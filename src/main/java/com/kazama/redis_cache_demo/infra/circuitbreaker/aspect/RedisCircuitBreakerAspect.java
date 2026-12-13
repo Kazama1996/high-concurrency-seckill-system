@@ -48,11 +48,24 @@ public class RedisCircuitBreakerAspect {
             long duration = System.currentTimeMillis() - start;
             redisCircuitBreaker.onSuccess(duration, TimeUnit.MILLISECONDS);
             return result;
-        }catch(Exception e){
+        }catch(Throwable e){
+            long duration = System.currentTimeMillis() - start;
 
+            // Every acquired permission must be settled exactly once. In HALF_OPEN only
+            // permittedNumberOfCallsInHalfOpenState permits exist; one that is never
+            // settled stays taken, and once all are taken the breaker rejects every call
+            // and never leaves HALF_OPEN.
             if (e instanceof RedisException || e instanceof TimeoutException || e instanceof DataAccessException) {
-                long duration = System.currentTimeMillis() - start;
                 redisCircuitBreaker.onError(duration, TimeUnit.MILLISECONDS, e);
+            } else if (e instanceof Exception) {
+                // Business outcomes (sold out, duplicate order, rate limited, ...) are only
+                // reached after Redis has answered, so Redis did its job: record a success.
+                // Releasing the permit instead would never let the breaker close during a
+                // sold-out flood, since those calls would produce no result at all.
+                redisCircuitBreaker.onSuccess(duration, TimeUnit.MILLISECONDS);
+            } else {
+                // An Error says nothing about Redis's health: hand the permit back unrecorded.
+                redisCircuitBreaker.releasePermission();
             }
             throw e;
         }
