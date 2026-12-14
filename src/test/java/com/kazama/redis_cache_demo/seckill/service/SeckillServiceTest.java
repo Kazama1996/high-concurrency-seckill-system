@@ -33,6 +33,7 @@ import java.time.ZonedDateTime;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
@@ -102,6 +103,38 @@ class SeckillServiceTest {
 
         assertEquals(ORDER_ID, result);
         verify(orderService).createOrder(any());
+    }
+
+    @Test
+    void deductStock_success_removesPendingEntry() {
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any())).thenReturn(savedOrder());
+
+        seckillService.deductStock(request(2));
+
+        verify(seckillActivityCacheService).removePending(ACTIVITY_ID, USER_ID, 2);
+    }
+
+    @Test
+    void deductStock_removingPendingEntryFails_orderStillSucceeds() {
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any())).thenReturn(savedOrder());
+        doThrow(new RedisSystemException("redis down", new RuntimeException()))
+                .when(seckillActivityCacheService).removePending(anyLong(), anyLong(), anyInt());
+
+        assertEquals(ORDER_ID, seckillService.deductStock(request(1)));
+        verify(orderDBCircuitBreaker, never()).onError(anyLong(), any(), any());
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_orderOutcomeUnknown_keepsPendingEntryForReconciliation() {
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any())).thenThrow(new QueryTimeoutException("timeout"));
+
+        assertThrows(QueryTimeoutException.class, () -> seckillService.deductStock(request(1)));
+
+        verify(seckillActivityCacheService, never()).removePending(anyLong(), anyLong(), anyInt());
     }
 
     @Test

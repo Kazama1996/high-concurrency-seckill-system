@@ -2,6 +2,7 @@ package com.kazama.redis_cache_demo.seckill.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kazama.redis_cache_demo.AbstractRedisIntegrationTest;
+import com.kazama.redis_cache_demo.seckill.dto.PendingBuyer;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -18,6 +19,7 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
 
     private static final String STOCK_KEY_PREFIX = "seckill:stock:";
     private static final String ORDERS_KEY_PREFIX = "seckill:orders:";
+    private static final String PENDING_KEY_PREFIX = "seckill:pending:";
 
     private static final AtomicLong ACTIVITY_ID_SEQ = new AtomicLong(9_000_000);
 
@@ -51,6 +53,10 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
 
     private String ordersKey() {
         return ORDERS_KEY_PREFIX + activityId;
+    }
+
+    private String pendingKey() {
+        return PENDING_KEY_PREFIX + activityId;
     }
 
     private SeckillRequest request(long userId, int quantity) {
@@ -178,6 +184,83 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
         assertThat(result).isEqualTo(-1L);
         assertThat(redisTemplate.hasKey(stockKey())).isFalse();
         assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isFalse();
+    }
+
+    // ------------------------------------------------------------ pending (reconciliation)
+
+    @Test
+    void deduct_success_registersPendingEntryExpiringWithStockKey() {
+        cacheService.reset(activityId, 10, 60);
+        long before = System.currentTimeMillis();
+
+        cacheService.deductStock(request(1L, 2));
+
+        Double score = redisTemplate.opsForZSet().score(pendingKey(), "1:2");
+        assertThat(score).isNotNull();
+        assertThat(score.longValue()).isBetween(before, System.currentTimeMillis());
+        assertThat(redisTemplate.getExpire(pendingKey())).isPositive().isLessThanOrEqualTo(60L);
+    }
+
+    @Test
+    void deduct_soldOutOrDuplicate_doesNotRegisterPendingEntry() {
+        cacheService.reset(activityId, 2, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        cacheService.deductStock(request(1L, 1));   // duplicate
+        cacheService.deductStock(request(2L, 1));   // sold out
+
+        assertThat(redisTemplate.opsForZSet().range(pendingKey(), 0, -1)).containsExactly("1:2");
+    }
+
+    @Test
+    void compensate_removesPendingEntry() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        cacheService.compensateStock(request(1L, 2));
+
+        assertThat(redisTemplate.opsForZSet().score(pendingKey(), "1:2")).isNull();
+    }
+
+    @Test
+    void removePending_removesOnlyThatBuyer() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+        cacheService.deductStock(request(2L, 1));
+
+        cacheService.removePending(activityId, 1L, 2);
+
+        assertThat(redisTemplate.opsForZSet().range(pendingKey(), 0, -1)).containsExactly("2:1");
+        // The buyer set is untouched: the user really bought
+        assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isTrue();
+    }
+
+    @Test
+    void findPendingBuyersBefore_returnsOnlyOlderThanCutoff_oldestFirst_upToLimit() {
+        redisTemplate.opsForZSet().add(pendingKey(), "1:2", 1000);
+        redisTemplate.opsForZSet().add(pendingKey(), "2:1", 2000);
+        redisTemplate.opsForZSet().add(pendingKey(), "3:1", 3000);
+        redisTemplate.opsForZSet().add(pendingKey(), "4:1", 9000);   // newer than cutoff
+
+        assertThat(cacheService.findPendingBuyersBefore(activityId, 5000, 10))
+                .containsExactly(new PendingBuyer(1L, 2), new PendingBuyer(2L, 1), new PendingBuyer(3L, 1));
+        assertThat(cacheService.findPendingBuyersBefore(activityId, 5000, 2))
+                .containsExactly(new PendingBuyer(1L, 2), new PendingBuyer(2L, 1));
+    }
+
+    @Test
+    void findPendingBuyersBefore_noPendingKey_returnsEmpty() {
+        assertThat(cacheService.findPendingBuyersBefore(activityId, Long.MAX_VALUE, 10)).isEmpty();
+    }
+
+    @Test
+    void reset_clearsPendingEntries() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        cacheService.reset(activityId, 10, 60);
+
+        assertThat(redisTemplate.hasKey(pendingKey())).isFalse();
     }
 
     @Test

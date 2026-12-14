@@ -16,6 +16,15 @@ public interface SeckillActivityRepository extends JpaRepository<SeckillActivity
     @Query("SELECT p.id FROM Product p")
     List<Long> findAllIds();
 
+    /** Ids of activities on sale at {@code now} (started, not ended, not cancelled). */
+    @Query("""
+      SELECT s.id FROM SeckillActivity s
+      WHERE s.status <> 'CANCELLED'
+      AND s.startTime <= :now
+      AND s.endTime > :now
+    """)
+    List<Long> findIdsOnSaleAt(@org.springframework.data.repository.query.Param("now") ZonedDateTime now);
+
     @Query("""
       SELECT s FROM SeckillActivity s
       WHERE s.productId IN (:productIds)
