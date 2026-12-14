@@ -27,4 +27,10 @@ public class SeckillActivityExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ErrorResponse.of(HttpStatus.CONFLICT.value() , e.getMessage()));
     }
+
+    @ExceptionHandler(SeckillDbStockExhaustedException.class)
+    public ResponseEntity<ErrorResponse> handleSeckillDbStockExhausted(SeckillDbStockExhaustedException e) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ErrorResponse.of(HttpStatus.CONFLICT.value() , e.getMessage()));
+    }
 }
