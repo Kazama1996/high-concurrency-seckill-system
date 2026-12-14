@@ -53,7 +53,7 @@ public class SeckillCacheWarmingJob implements Job {
 
             // activity cache service
             seckillActivityCacheService.setActivity(seckillActivityDTO.id(), seckillActivityDTO, ttl);
-            seckillActivityCacheService.setStock(seckillActivityDTO.id(), seckillActivityDTO.totalStock(), ttl);
+            seckillActivityCacheService.setStockIfAbsent(seckillActivityDTO.id(), seckillActivityDTO.totalStock(), ttl);
             log.info("Cache warming success for activityId: {}, ttl: {}s", activityId, ttl);
         }catch(Exception e){
             log.error("Cache warming failed for activityId: {}", activityId, e);

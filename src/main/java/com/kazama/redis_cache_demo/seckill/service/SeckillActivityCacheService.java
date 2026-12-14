@@ -79,10 +79,25 @@ public class SeckillActivityCacheService {
         }
     }
 
-    public void setStock(Long activityId , long stock, long ttl){
+    /**
+     * Writes the initial stock only if the stock key does not exist yet ({@code SET NX EX}).
+     * <p>
+     * Used by cache warming and by the rewarming path. Once the activity is selling, the stock
+     * key holds the live counter: a late or repeated warming run, or a rewarm triggered because
+     * only the activity JSON was evicted, must not overwrite it back to the initial value.
+     * The TTL is set in the same command, so the key can never be left without an expiry.
+     * Use {@link #reset} to overwrite on purpose.
+     *
+     * @return true if the stock was written, false if a stock key already existed
+     */
+    public boolean setStockIfAbsent(Long activityId , long stock, long ttl){
         String key = buildStockKey(activityId);
-        redisTemplate.opsForValue().set(key,String.valueOf(stock) , Duration.ofSeconds(ttl));
-
+        boolean written = Boolean.TRUE.equals(
+                redisTemplate.opsForValue().setIfAbsent(key, String.valueOf(stock), Duration.ofSeconds(ttl)));
+        if(!written){
+            log.info("Stock key {} already exists, keep the live value instead of writing {}", key, stock);
+        }
+        return written;
     }
 
     public CacheResult<SeckillActivityDTO> getActivity(Long activityId){

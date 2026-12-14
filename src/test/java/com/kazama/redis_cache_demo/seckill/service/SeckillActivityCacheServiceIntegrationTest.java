@@ -263,6 +263,43 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
         assertThat(redisTemplate.hasKey(pendingKey())).isFalse();
     }
 
+    // ------------------------------------------------------------ setStockIfAbsent (warming / rewarming)
+
+    @Test
+    void setStockIfAbsent_noStockKey_writesStockWithTtl() {
+        boolean written = cacheService.setStockIfAbsent(activityId, 100, 60);
+
+        assertThat(written).isTrue();
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("100");
+        assertThat(redisTemplate.getExpire(stockKey())).isPositive().isLessThanOrEqualTo(60L);
+    }
+
+    @Test
+    void setStockIfAbsent_whileSelling_keepsLiveStockAndBuyers() {
+        cacheService.setStockIfAbsent(activityId, 100, 60);
+        for (long userId = 1; userId <= 60; userId++) {
+            cacheService.deductStock(request(userId, 1));
+        }
+
+        // A late or repeated warming run, or a rewarm after only the activity JSON was evicted
+        boolean written = cacheService.setStockIfAbsent(activityId, 100, 600);
+
+        assertThat(written).isFalse();
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("40");
+        assertThat(redisTemplate.getExpire(stockKey())).isLessThanOrEqualTo(60L);
+        assertThat(redisTemplate.opsForSet().size(ordersKey())).isEqualTo(60L);
+    }
+
+    @Test
+    void reset_stillOverwritesExistingStock() {
+        cacheService.setStockIfAbsent(activityId, 100, 60);
+        cacheService.deductStock(request(1L, 5));
+
+        cacheService.reset(activityId, 100, 60);
+
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("100");
+    }
+
     @Test
     void compensate_keepsStockKeyTtl() {
         cacheService.reset(activityId, 10, 60);

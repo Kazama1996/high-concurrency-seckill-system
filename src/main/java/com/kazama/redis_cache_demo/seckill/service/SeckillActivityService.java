@@ -97,7 +97,7 @@ public class SeckillActivityService {
         }
 
         seckillActivityCacheService.setActivity(dto.id() , dto, ttl);
-        seckillActivityCacheService.setStock(dto.id() , dto.remainingStock() , ttl);
+        seckillActivityCacheService.setStockIfAbsent(dto.id() , dto.remainingStock() , ttl);
     }
 
     private void setNullByActivityId(Long activityId){
