@@ -78,57 +78,63 @@ public class SeckillService {
             throw new SeckillActivityNotFoundException("Seckill Activity is expire"+activityId);
         }
 
-        long result = seckillActivityCacheService.deductStock(request);
-
-
-
-
-        if (result == -1L) {
-            throw new SeckillActivityNotFoundException("Activity expired: " + activityId);
-        }
-
-        if(result == -2L){
-            throw new DuplicateOrderException("Order is duplicate for activity " + activityId + ", userId: " + userId);
-        }
-
-        if (result == -3L) {
-            throw new SeckillStockExhaustedException("Stock exhausted for activity: " + activityId);
-        }
-
-
-
+        // Acquire the order-DB permit BEFORE the Lua deduction: if the breaker is open we must
+        // reject while Redis is still untouched, otherwise the unit is lost and the user's retry
+        // is rejected by Lua as a duplicate (-2).
         if(!orderDBCircuitBreaker.tryAcquirePermission()){
             throw new OrderDBUnavailableException("Order db circuit breaker is open");
         }
 
-        long start = System.currentTimeMillis();
+        // Every exit must settle the permit exactly once. Paths that never reach the DB
+        // (sold out, duplicate, Redis error, ...) release it instead of recording a result:
+        // counting them as successes would let half-open probes that never tested the DB
+        // close the breaker, while not settling them would leak the half-open permits.
+        boolean dbCalled = false;
+        long start = 0L;
+        try {
+            long result = seckillActivityCacheService.deductStock(request);
 
+            if (result == -1L) {
+                throw new SeckillActivityNotFoundException("Activity expired: " + activityId);
+            }
 
-        Orders orders = Orders
-                .builder()
-                .id(snowflakeGenerator.nextId())
-                .userId(userId)
-                .productId(dto.productId())
-                .seckillActivityId(dto.id())
-                .quantity(quantity)
-                .originalPrice(dto.originalPrice())
-                .seckillPrice(dto.seckillPrice())
-                .orderStatus(OrderStatus.UNPAID)
-                .build();
-        Supplier<Orders> supplier = Retry.decorateSupplier(orderCreationRetry , ()->orderService.createOrder(orders));
+            if(result == -2L){
+                throw new DuplicateOrderException("Order is duplicate for activity " + activityId + ", userId: " + userId);
+            }
 
+            if (result == -3L) {
+                throw new SeckillStockExhaustedException("Stock exhausted for activity: " + activityId);
+            }
 
-        try{
+            Orders orders = Orders
+                    .builder()
+                    .id(snowflakeGenerator.nextId())
+                    .userId(userId)
+                    .productId(dto.productId())
+                    .seckillActivityId(dto.id())
+                    .quantity(quantity)
+                    .originalPrice(dto.originalPrice())
+                    .seckillPrice(dto.seckillPrice())
+                    .orderStatus(OrderStatus.UNPAID)
+                    .build();
+            Supplier<Orders> supplier = Retry.decorateSupplier(orderCreationRetry , ()->orderService.createOrder(orders));
+
+            start = System.currentTimeMillis();
+            dbCalled = true;
             Orders res = supplier.get();
             long duration = System.currentTimeMillis() - start;
             orderDBCircuitBreaker.onSuccess(duration, TimeUnit.MILLISECONDS);
 
             log.info("Seckill success, activityId: {}, userId: {}, remaining: {}", activityId, userId, result);
             return res.getId();
-        }catch (Exception e){
-            long duration = System.currentTimeMillis() - start;
-            orderDBCircuitBreaker.onError(duration , TimeUnit.MILLISECONDS , e);
-            throw e;
+        } catch (Throwable t) {
+            if (dbCalled) {
+                long duration = System.currentTimeMillis() - start;
+                orderDBCircuitBreaker.onError(duration , TimeUnit.MILLISECONDS , t);
+            } else {
+                orderDBCircuitBreaker.releasePermission();
+            }
+            throw t;
         }
 
 
