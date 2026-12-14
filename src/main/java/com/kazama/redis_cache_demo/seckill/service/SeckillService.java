@@ -18,8 +18,11 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -78,6 +81,22 @@ public class SeckillService {
             throw new SeckillActivityNotFoundException("Seckill Activity is expire"+activityId);
         }
 
+        // Build the order (incl. generating its id, which can fail, e.g. on clock rollback)
+        // BEFORE the Lua deduction: once Redis is deducted, the only step left before the DB
+        // call must be one that cannot fail, or the unit would be lost with nothing to give it
+        // back. Sold-out/duplicate requests waste an id; ids need not be contiguous.
+        Orders orders = Orders
+                .builder()
+                .id(snowflakeGenerator.nextId())
+                .userId(userId)
+                .productId(dto.productId())
+                .seckillActivityId(dto.id())
+                .quantity(quantity)
+                .originalPrice(dto.originalPrice())
+                .seckillPrice(dto.seckillPrice())
+                .orderStatus(OrderStatus.UNPAID)
+                .build();
+
         // Acquire the order-DB permit BEFORE the Lua deduction: if the breaker is open we must
         // reject while Redis is still untouched, otherwise the unit is lost and the user's retry
         // is rejected by Lua as a duplicate (-2).
@@ -91,6 +110,9 @@ public class SeckillService {
         // close the breaker, while not settling them would leak the half-open permits.
         boolean dbCalled = false;
         long start = 0L;
+        // Every failed order-creation attempt (Retry may run several). Compensation looks at
+        // all of them, not just the last one: an earlier attempt may have committed.
+        List<Throwable> attemptFailures = new ArrayList<>();
         try {
             long result = seckillActivityCacheService.deductStock(request);
 
@@ -106,18 +128,14 @@ public class SeckillService {
                 throw new SeckillStockExhaustedException("Stock exhausted for activity: " + activityId);
             }
 
-            Orders orders = Orders
-                    .builder()
-                    .id(snowflakeGenerator.nextId())
-                    .userId(userId)
-                    .productId(dto.productId())
-                    .seckillActivityId(dto.id())
-                    .quantity(quantity)
-                    .originalPrice(dto.originalPrice())
-                    .seckillPrice(dto.seckillPrice())
-                    .orderStatus(OrderStatus.UNPAID)
-                    .build();
-            Supplier<Orders> supplier = Retry.decorateSupplier(orderCreationRetry , ()->orderService.createOrder(orders));
+            Supplier<Orders> supplier = Retry.decorateSupplier(orderCreationRetry , () -> {
+                try {
+                    return orderService.createOrder(orders);
+                } catch (RuntimeException | Error e) {
+                    attemptFailures.add(e);
+                    throw e;
+                }
+            });
 
             start = System.currentTimeMillis();
             dbCalled = true;
@@ -131,12 +149,52 @@ public class SeckillService {
             if (dbCalled) {
                 long duration = System.currentTimeMillis() - start;
                 orderDBCircuitBreaker.onError(duration , TimeUnit.MILLISECONDS , t);
+                if (allFailedBeforeTransactionStarted(attemptFailures, t)) {
+                    compensateCacheStock(request, t);
+                }
+                // Otherwise the outcome is unknown (the order may have committed): leave Redis
+                // as is. Giving the unit back could oversell; a reconciliation job is the fix.
             } else {
                 orderDBCircuitBreaker.releasePermission();
             }
             throw t;
         }
+    }
 
+    /**
+     * Whether every order-creation attempt failed before its transaction started, so the order
+     * was definitely NOT committed to the DB and the Redis deduction can be given back.
+     *
+     * Deliberately narrow: only a transaction that never started qualifies. Most other DB
+     * failures (flush/commit errors, timeouts, broken connections) can surface after the
+     * COMMIT was sent, so the order may exist. {@code DataIntegrityViolationException} is
+     * excluded too: hitting {@code uq_orders_user_activity} means the user may already have
+     * an order.
+     *
+     * {@code thrown} must itself be one of the attempt failures (Retry rethrows the last one).
+     * Otherwise it came from somewhere else, e.g. a step after a retry that succeeded, and the
+     * order may well be committed. This also rules out an empty list.
+     */
+    private static boolean allFailedBeforeTransactionStarted(List<Throwable> attemptFailures, Throwable thrown) {
+        return attemptFailures.contains(thrown)
+                && attemptFailures.stream().allMatch(e -> e instanceof CannotCreateTransactionException);
+    }
 
+    /**
+     * Redis-only compensation: gives the unit back to the cached stock and removes the user
+     * from the buyer set, so they can buy again. A failure here is logged and attached to the
+     * original exception, never thrown in its place: the caller must still see why the order
+     * failed.
+     */
+    private void compensateCacheStock(SeckillRequest request, Throwable cause) {
+        try {
+            long result = seckillActivityCacheService.compensateStock(request);
+            log.warn("DB order was not committed, compensated Redis stock. activityId: {}, userId: {}, result: {}",
+                    request.activityId(), request.userId(), result);
+        } catch (RuntimeException e) {
+            log.error("Failed to compensate Redis stock, the unit stays deducted. activityId: {}, userId: {}",
+                    request.activityId(), request.userId(), e);
+            cause.addSuppressed(e);
+        }
     }
 }
