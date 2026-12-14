@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kazama.redis_cache_demo.infra.cache.CacheResult;
 import com.kazama.redis_cache_demo.product.dto.ProductDTO;
+import com.kazama.redis_cache_demo.seckill.dto.PendingBuyer;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
 import com.kazama.redis_cache_demo.seckill.entity.SeckillActivity;
@@ -20,6 +21,8 @@ import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 @Service
@@ -33,6 +36,7 @@ public class SeckillActivityCacheService {
     private static final String STOCK_KEY_PREFIX = "seckill:stock:";
     private static final String ACTIVITY_KEY_PREFIX = "seckill:activity:";
     private static final String ORDERS_KEY_PREFIX = "seckill:orders:";
+    private static final String PENDING_KEY_PREFIX = "seckill:pending:";
     private static final String NULL_CACHE_VALUE =  "NULL";
     private static final long NULL_CACHE_TTL = 120;
 
@@ -51,6 +55,14 @@ public class SeckillActivityCacheService {
     }
     private String buildOrderKey(Long activityId){
         return ORDERS_KEY_PREFIX+activityId;
+    }
+    private String buildPendingKey(Long activityId){
+        return PENDING_KEY_PREFIX+activityId;
+    }
+
+    /** Pending member format, shared with deduct_stock.lua / compensate_stock.lua: "userId:quantity". */
+    private static String buildPendingMember(Long userId, Integer quantity){
+        return userId + ":" + quantity;
     }
     private String buildActivityKey(Long activityId){
         return ACTIVITY_KEY_PREFIX+activityId;
@@ -145,11 +157,13 @@ public class SeckillActivityCacheService {
     public long deductStock(SeckillRequest request){
         String stockKey = buildStockKey(request.activityId());
         String ordersKey = buildOrderKey(request.activityId());
+        String pendingKey = buildPendingKey(request.activityId());
 
         Long result = redisTemplate.execute(DEDUCT_STOCK_SCRIPT,
-                Arrays.asList(stockKey, ordersKey),
+                Arrays.asList(stockKey, ordersKey, pendingKey),
                 String.valueOf(request.userId()) ,
-                String.valueOf(request.quantity()));
+                String.valueOf(request.quantity()),
+                String.valueOf(System.currentTimeMillis()));
 
 
         if(result ==null){
@@ -173,9 +187,10 @@ public class SeckillActivityCacheService {
     public long compensateStock(SeckillRequest request){
         String stockKey = buildStockKey(request.activityId());
         String ordersKey = buildOrderKey(request.activityId());
+        String pendingKey = buildPendingKey(request.activityId());
 
         Long result = redisTemplate.execute(COMPENSATE_STOCK_SCRIPT,
-                Arrays.asList(stockKey, ordersKey),
+                Arrays.asList(stockKey, ordersKey, pendingKey),
                 String.valueOf(request.userId()),
                 String.valueOf(request.quantity()));
 
@@ -190,12 +205,33 @@ public class SeckillActivityCacheService {
         return result;
     }
 
+    /**
+     * Marks the request's DB order as confirmed: it no longer needs reconciliation.
+     */
+    public void removePending(Long activityId, Long userId, Integer quantity){
+        redisTemplate.opsForZSet().remove(buildPendingKey(activityId), buildPendingMember(userId, quantity));
+    }
+
+    /**
+     * Buyers registered by deduct_stock.lua before {@code cutoffMillis} whose DB order is still
+     * unconfirmed, oldest first, at most {@code limit}.
+     */
+    public List<PendingBuyer> findPendingBuyersBefore(Long activityId, long cutoffMillis, int limit){
+        Set<String> members = redisTemplate.opsForZSet()
+                .rangeByScore(buildPendingKey(activityId), Double.NEGATIVE_INFINITY, cutoffMillis, 0, limit);
+        if(members == null || members.isEmpty()){
+            return List.of();
+        }
+        return members.stream().map(PendingBuyer::parse).toList();
+    }
+
     public void reset(Long activityId , long totalStock , long ttl){
         String stockKey = buildStockKey(activityId);
         redisTemplate.opsForValue().set(stockKey, String.valueOf(totalStock), Duration.ofSeconds(ttl));
 
         String ordersKey = buildOrderKey(activityId);
         redisTemplate.delete(ordersKey);
+        redisTemplate.delete(buildPendingKey(activityId));
 
         log.info("Reset activity {} stock to {}", activityId, totalStock);
 

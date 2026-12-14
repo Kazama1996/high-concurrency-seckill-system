@@ -1,6 +1,7 @@
 -- Give back a unit taken by deduct_stock.lua when the order is known NOT to have been written.
 -- KEYS[1] = seckill:stock:{activityId}
 -- KEYS[2] = seckill:orders:{activityId}
+-- KEYS[3] = seckill:pending:{activityId}
 -- ARGV[1] = userId
 -- ARGV[2] = quantity
 --
@@ -10,6 +11,9 @@
 --   -2 user not in the buyer set: nothing to compensate (already compensated, or never deducted)
 --
 -- SREM gates the INCRBY, so running the compensation more than once gives the unit back only once.
+
+-- The entry is settled either way: no longer waiting for a DB order.
+redis.call('ZREM', KEYS[3], ARGV[1] .. ':' .. ARGV[2])
 
 local removed = redis.call('SREM', KEYS[2], ARGV[1])
 

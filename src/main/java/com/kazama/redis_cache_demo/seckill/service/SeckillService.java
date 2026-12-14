@@ -143,6 +143,8 @@ public class SeckillService {
             long duration = System.currentTimeMillis() - start;
             orderDBCircuitBreaker.onSuccess(duration, TimeUnit.MILLISECONDS);
 
+            confirmPending(request);
+
             log.info("Seckill success, activityId: {}, userId: {}, remaining: {}", activityId, userId, result);
             return res.getId();
         } catch (Throwable t) {
@@ -178,6 +180,20 @@ public class SeckillService {
     private static boolean allFailedBeforeTransactionStarted(List<Throwable> attemptFailures, Throwable thrown) {
         return attemptFailures.contains(thrown)
                 && attemptFailures.stream().allMatch(e -> e instanceof CannotCreateTransactionException);
+    }
+
+    /**
+     * The DB order is committed: drop the pending entry so reconciliation skips it. Best effort:
+     * the order already succeeded, so a Redis failure here must not fail the request. A leftover
+     * entry is harmless, since reconciliation finds the order in the DB and only removes it.
+     */
+    private void confirmPending(SeckillRequest request) {
+        try {
+            seckillActivityCacheService.removePending(request.activityId(), request.userId(), request.quantity());
+        } catch (RuntimeException e) {
+            log.warn("Failed to remove pending entry, reconciliation will clear it. activityId: {}, userId: {}",
+                    request.activityId(), request.userId(), e);
+        }
     }
 
     /**
