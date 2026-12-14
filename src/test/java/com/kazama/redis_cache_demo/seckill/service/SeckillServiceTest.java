@@ -21,14 +21,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.data.redis.RedisSystemException;
+import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionSystemException;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.ZonedDateTime;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -304,5 +310,171 @@ class SeckillServiceTest {
                 () -> seckillService.deductStock(request(1)));
 
         verify(orderDBCircuitBreaker).onError(anyLong(), any(), any());
+        // Outcome unknown (generic failure): never compensate
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_orderIdGenerationFails_redisStockNeverDeducted() {
+        // Order id is generated before the Lua deduction: a failure here must leave Redis
+        // untouched, since nothing after this point would compensate it.
+        when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
+                .thenReturn(CacheResult.hit(activeActivity()));
+        when(snowflakeGenerator.nextId()).thenThrow(new IllegalStateException("clock moved backwards"));
+
+        assertThrows(IllegalStateException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        verify(seckillActivityCacheService, never()).deductStock(any());
+        verify(orderDBCircuitBreaker, never()).tryAcquirePermission();
+        verifyNoInteractions(orderService);
+    }
+
+    // ------------------------------------------------------------ compensation
+
+    private void stubUntilOrderCreation() {
+        when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
+                .thenReturn(CacheResult.hit(activeActivity()));
+        when(orderDBCircuitBreaker.tryAcquirePermission()).thenReturn(true);
+        when(seckillActivityCacheService.deductStock(any())).thenReturn(49L);
+        when(snowflakeGenerator.nextId()).thenReturn(ORDER_ID);
+    }
+
+    @Test
+    void deductStock_transactionNeverStarted_compensatesRedisAndRethrows() {
+        stubUntilOrderCreation();
+        CannotCreateTransactionException failure =
+                new CannotCreateTransactionException("Could not open JPA EntityManager for transaction");
+        when(orderService.createOrder(any())).thenThrow(failure);
+
+        CannotCreateTransactionException thrown = assertThrows(CannotCreateTransactionException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        assertSame(failure, thrown);
+        verify(seckillActivityCacheService).compensateStock(request(1));
+        verify(orderDBCircuitBreaker).onError(anyLong(), any(), eq(failure));
+    }
+
+    @Test
+    void deductStock_uniqueConstraintViolation_doesNotCompensate() {
+        // uq_orders_user_activity: the user may already have a committed order, so giving the
+        // unit back would oversell.
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new DataIntegrityViolationException("uq_orders_user_activity"));
+
+        assertThrows(DataIntegrityViolationException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_commitOutcomeUnknown_doesNotCompensate() {
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new TransactionSystemException("connection lost during commit"));
+
+        assertThrows(TransactionSystemException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_earlierRetryAttemptOutcomeUnknown_doesNotCompensateEvenIfLastFailureIsDefinite() {
+        // Attempt 1 may have committed; attempt 2 failing to start a transaction says nothing
+        // about attempt 1, so the unit must not be given back.
+        SeckillService service = new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                orderDBCircuitBreaker,
+                Retry.of("test-2-attempts", RetryConfig.custom()
+                        .maxAttempts(2)
+                        .waitDuration(Duration.ofMillis(1))
+                        .build()),
+                orderService,
+                snowflakeGenerator
+        );
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new QueryTimeoutException("timeout"))
+                .thenThrow(new CannotCreateTransactionException("pool exhausted"));
+
+        assertThrows(CannotCreateTransactionException.class,
+                () -> service.deductStock(request(1)));
+
+        verify(orderService, times(2)).createOrder(any());
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_allRetryAttemptsNeverStartedTransaction_compensatesOnce() {
+        SeckillService service = new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                orderDBCircuitBreaker,
+                Retry.of("test-3-attempts", RetryConfig.custom()
+                        .maxAttempts(3)
+                        .waitDuration(Duration.ofMillis(1))
+                        .build()),
+                orderService,
+                snowflakeGenerator
+        );
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new CannotCreateTransactionException("pool exhausted"));
+
+        assertThrows(CannotCreateTransactionException.class,
+                () -> service.deductStock(request(1)));
+
+        verify(orderService, times(3)).createOrder(any());
+        verify(seckillActivityCacheService, times(1)).compensateStock(request(1));
+    }
+
+    @Test
+    void deductStock_retrySucceedsThenLaterStepThrows_doesNotCompensate() {
+        // Attempt 1 never started a transaction, attempt 2 committed the order. An exception
+        // thrown after that (here: by onSuccess) is not an attempt failure, so the committed
+        // order's unit must not be given back.
+        SeckillService service = new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                orderDBCircuitBreaker,
+                Retry.of("test-2-attempts", RetryConfig.custom()
+                        .maxAttempts(2)
+                        .waitDuration(Duration.ofMillis(1))
+                        .build()),
+                orderService,
+                snowflakeGenerator
+        );
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new CannotCreateTransactionException("pool exhausted"))
+                .thenReturn(savedOrder());
+        doThrow(new IllegalStateException("boom"))
+                .when(orderDBCircuitBreaker).onSuccess(anyLong(), any());
+
+        assertThrows(IllegalStateException.class,
+                () -> service.deductStock(request(1)));
+
+        verify(orderService, times(2)).createOrder(any());
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_compensationItselfFails_originalExceptionStillPropagates() {
+        stubUntilOrderCreation();
+        CannotCreateTransactionException failure = new CannotCreateTransactionException("db down");
+        when(orderService.createOrder(any())).thenThrow(failure);
+        RedisSystemException redisDown = new RedisSystemException("redis down", new RuntimeException());
+        when(seckillActivityCacheService.compensateStock(any())).thenThrow(redisDown);
+
+        CannotCreateTransactionException thrown = assertThrows(CannotCreateTransactionException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        assertSame(failure, thrown);
+        assertArrayEquals(new Throwable[]{redisDown}, thrown.getSuppressed());
+        verify(orderDBCircuitBreaker).onError(anyLong(), any(), eq(failure));
     }
 }

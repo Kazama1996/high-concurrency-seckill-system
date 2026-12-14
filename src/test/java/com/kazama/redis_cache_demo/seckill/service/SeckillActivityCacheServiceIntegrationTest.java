@@ -126,4 +126,67 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
         assertThat(result).isEqualTo(0L);
         assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("0");
     }
+
+    // ------------------------------------------------------------ compensate_stock.lua
+
+    @Test
+    void compensate_restoresStockAndRemovesUser_soUserCanBuyAgain() {
+        cacheService.reset(activityId, 10, 60);
+        assertThat(cacheService.deductStock(request(1L, 2))).isEqualTo(8L);
+
+        long result = cacheService.compensateStock(request(1L, 2));
+
+        assertThat(result).isEqualTo(10L);
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("10");
+        assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isFalse();
+        // Not rejected as a duplicate (-2) any more
+        assertThat(cacheService.deductStock(request(1L, 2))).isEqualTo(8L);
+    }
+
+    @Test
+    void compensate_calledTwice_restoresStockOnlyOnce() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        cacheService.compensateStock(request(1L, 2));
+        long second = cacheService.compensateStock(request(1L, 2));
+
+        assertThat(second).isEqualTo(-2L);
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("10");
+    }
+
+    @Test
+    void compensate_userNotInBuyerSet_doesNothing() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        long result = cacheService.compensateStock(request(2L, 2));
+
+        assertThat(result).isEqualTo(-2L);
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("8");
+        assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isTrue();
+    }
+
+    @Test
+    void compensate_stockKeyGone_doesNotRecreateItWithoutTtl() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+        redisTemplate.delete(stockKey());
+
+        long result = cacheService.compensateStock(request(1L, 2));
+
+        assertThat(result).isEqualTo(-1L);
+        assertThat(redisTemplate.hasKey(stockKey())).isFalse();
+        assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isFalse();
+    }
+
+    @Test
+    void compensate_keepsStockKeyTtl() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        cacheService.compensateStock(request(1L, 2));
+
+        assertThat(redisTemplate.getExpire(stockKey())).isPositive();
+    }
 }

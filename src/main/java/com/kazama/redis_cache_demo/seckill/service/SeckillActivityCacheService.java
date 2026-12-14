@@ -41,6 +41,11 @@ public class SeckillActivityCacheService {
             Long.class
     );
 
+    private static final RedisScript<Long> COMPENSATE_STOCK_SCRIPT = RedisScript.of(
+            new ClassPathResource("lua/seckill/compensate_stock.lua"),
+            Long.class
+    );
+
     private String buildStockKey(Long activityId){
         return STOCK_KEY_PREFIX+activityId;
     }
@@ -155,6 +160,33 @@ public class SeckillActivityCacheService {
         log.debug("Deduct stock for activityId: {}, result: {}", request.activityId(), result);
 
 
+        return result;
+    }
+
+    /**
+     * Undoes a {@link #deductStock} for a request whose order is known NOT to have been written.
+     * Idempotent: the unit is given back only if the user was still in the buyer set.
+     *
+     * @return stock after compensation (>= 1); -1 if the stock key is gone (user removed, stock
+     *         not recreated); -2 if the user was not in the buyer set (nothing done)
+     */
+    public long compensateStock(SeckillRequest request){
+        String stockKey = buildStockKey(request.activityId());
+        String ordersKey = buildOrderKey(request.activityId());
+
+        Long result = redisTemplate.execute(COMPENSATE_STOCK_SCRIPT,
+                Arrays.asList(stockKey, ordersKey),
+                String.valueOf(request.userId()),
+                String.valueOf(request.quantity()));
+
+        if(result == null){
+            log.warn("Redis execute returned null when compensating activityId: {}, userId: {}",
+                    request.activityId(), request.userId());
+            return -2L;
+        }
+
+        log.debug("Compensate stock for activityId: {}, userId: {}, result: {}",
+                request.activityId(), request.userId(), result);
         return result;
     }
 
