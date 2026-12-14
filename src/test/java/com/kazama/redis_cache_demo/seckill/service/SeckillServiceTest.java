@@ -12,6 +12,7 @@ import com.kazama.redis_cache_demo.seckill.enums.Status;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillActivityNotFoundException;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillStockExhaustedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.retry.RetryConfig;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.RedisSystemException;
 
 import java.math.BigDecimal;
 import java.time.ZonedDateTime;
@@ -128,24 +130,32 @@ class SeckillServiceTest {
     void deductStock_stockExhausted_throwsSeckillStockExhaustedException() {
         when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
                 .thenReturn(CacheResult.hit(activeActivity()));
+        when(orderDBCircuitBreaker.tryAcquirePermission()).thenReturn(true);
         when(seckillActivityCacheService.deductStock(any())).thenReturn(-3L);
 
         assertThrows(SeckillStockExhaustedException.class,
                 () -> seckillService.deductStock(request(1)));
 
         verifyNoInteractions(orderService);
+        verify(orderDBCircuitBreaker).releasePermission();
+        verify(orderDBCircuitBreaker, never()).onSuccess(anyLong(), any());
+        verify(orderDBCircuitBreaker, never()).onError(anyLong(), any(), any());
     }
 
     @Test
     void deductStock_duplicateOrder_throwsDuplicateOrderException() {
         when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
                 .thenReturn(CacheResult.hit(activeActivity()));
+        when(orderDBCircuitBreaker.tryAcquirePermission()).thenReturn(true);
         when(seckillActivityCacheService.deductStock(any())).thenReturn(-2L);
 
         assertThrows(DuplicateOrderException.class,
                 () -> seckillService.deductStock(request(1)));
 
         verifyNoInteractions(orderService);
+        verify(orderDBCircuitBreaker).releasePermission();
+        verify(orderDBCircuitBreaker, never()).onSuccess(anyLong(), any());
+        verify(orderDBCircuitBreaker, never()).onError(anyLong(), any(), any());
     }
 
     @Test
@@ -153,12 +163,16 @@ class SeckillServiceTest {
         // Lua returns -1 when the stock key no longer exists (activity expired in Redis)
         when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
                 .thenReturn(CacheResult.hit(activeActivity()));
+        when(orderDBCircuitBreaker.tryAcquirePermission()).thenReturn(true);
         when(seckillActivityCacheService.deductStock(any())).thenReturn(-1L);
 
         assertThrows(SeckillActivityNotFoundException.class,
                 () -> seckillService.deductStock(request(1)));
 
         verifyNoInteractions(orderService);
+        verify(orderDBCircuitBreaker).releasePermission();
+        verify(orderDBCircuitBreaker, never()).onSuccess(anyLong(), any());
+        verify(orderDBCircuitBreaker, never()).onError(anyLong(), any(), any());
     }
 
     @Test
@@ -212,16 +226,69 @@ class SeckillServiceTest {
     }
 
     @Test
-    void deductStock_circuitBreakerOpen_throwsOrderDBUnavailableException() {
+    void deductStock_circuitBreakerOpen_throwsWithoutTouchingRedisStock() {
         when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
                 .thenReturn(CacheResult.hit(activeActivity()));
-        when(seckillActivityCacheService.deductStock(any())).thenReturn(49L);
         when(orderDBCircuitBreaker.tryAcquirePermission()).thenReturn(false);
 
         assertThrows(OrderDBUnavailableException.class,
                 () -> seckillService.deductStock(request(1)));
 
+        // Stock and buyer set must stay untouched: otherwise the unit is lost and the
+        // user's retry after recovery is rejected by Lua as a duplicate order (-2).
+        verify(seckillActivityCacheService, never()).deductStock(any());
         verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void deductStock_luaThrows_releasesPermitWithoutRecordingOutcome() {
+        when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
+                .thenReturn(CacheResult.hit(activeActivity()));
+        when(orderDBCircuitBreaker.tryAcquirePermission()).thenReturn(true);
+        when(seckillActivityCacheService.deductStock(any()))
+                .thenThrow(new RedisSystemException("redis down", new RuntimeException()));
+
+        assertThrows(RedisSystemException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        verify(orderDBCircuitBreaker).releasePermission();
+        verify(orderDBCircuitBreaker, never()).onError(anyLong(), any(), any());
+        verifyNoInteractions(orderService);
+    }
+
+    @Test
+    void deductStock_halfOpen_earlyReturnsDoNotConsumeOrCloseProbes() {
+        // Real breaker: 3 half-open probes. Sold-out responses never reach the DB, so they
+        // must neither leak a probe permit nor count as a successful probe.
+        CircuitBreaker realBreaker = CircuitBreaker.of("orderDB-test", CircuitBreakerConfig.custom()
+                .permittedNumberOfCallsInHalfOpenState(3)
+                .build());
+        realBreaker.transitionToOpenState();
+        realBreaker.transitionToHalfOpenState();
+        SeckillService service = new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                realBreaker,
+                Retry.of("test", RetryConfig.custom().maxAttempts(1).build()),
+                orderService,
+                snowflakeGenerator
+        );
+
+        when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
+                .thenReturn(CacheResult.hit(activeActivity()));
+        when(seckillActivityCacheService.deductStock(any()))
+                .thenReturn(-3L, -3L, -3L, 49L);
+        when(snowflakeGenerator.nextId()).thenReturn(ORDER_ID);
+        when(orderService.createOrder(any())).thenReturn(savedOrder());
+
+        for (int i = 0; i < 3; i++) {
+            assertThrows(SeckillStockExhaustedException.class,
+                    () -> service.deductStock(request(1)));
+        }
+        assertEquals(CircuitBreaker.State.HALF_OPEN, realBreaker.getState());
+
+        assertEquals(ORDER_ID, service.deductStock(request(1)));
+        verify(orderService).createOrder(any());
     }
 
     @Test
