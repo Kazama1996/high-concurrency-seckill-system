@@ -21,11 +21,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.data.redis.RedisSystemException;
-import org.springframework.transaction.CannotCreateTransactionException;
-import org.springframework.transaction.TransactionSystemException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -374,13 +374,13 @@ class SeckillServiceTest {
     }
 
     @Test
-    void deductStock_transactionNeverStarted_compensatesRedisAndRethrows() {
+    void deductStock_connectionNeverAcquired_compensatesRedisAndRethrows() {
         stubUntilOrderCreation();
-        CannotCreateTransactionException failure =
-                new CannotCreateTransactionException("Could not open JPA EntityManager for transaction");
+        CannotGetJdbcConnectionException failure =
+                new CannotGetJdbcConnectionException("Failed to obtain JDBC Connection");
         when(orderService.createOrder(any())).thenThrow(failure);
 
-        CannotCreateTransactionException thrown = assertThrows(CannotCreateTransactionException.class,
+        CannotGetJdbcConnectionException thrown = assertThrows(CannotGetJdbcConnectionException.class,
                 () -> seckillService.deductStock(request(1)));
 
         assertSame(failure, thrown);
@@ -403,12 +403,14 @@ class SeckillServiceTest {
     }
 
     @Test
-    void deductStock_commitOutcomeUnknown_doesNotCompensate() {
+    void deductStock_connectionLostAfterStatementSent_doesNotCompensate() {
+        // The statement may have autocommitted before the connection broke. The parent type of
+        // CannotGetJdbcConnectionException must not be mistaken for "never reached the DB".
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
-                .thenThrow(new TransactionSystemException("connection lost during commit"));
+                .thenThrow(new DataAccessResourceFailureException("I/O error: connection reset"));
 
-        assertThrows(TransactionSystemException.class,
+        assertThrows(DataAccessResourceFailureException.class,
                 () -> seckillService.deductStock(request(1)));
 
         verify(seckillActivityCacheService, never()).compensateStock(any());
@@ -416,7 +418,7 @@ class SeckillServiceTest {
 
     @Test
     void deductStock_earlierRetryAttemptOutcomeUnknown_doesNotCompensateEvenIfLastFailureIsDefinite() {
-        // Attempt 1 may have committed; attempt 2 failing to start a transaction says nothing
+        // Attempt 1 may have committed; attempt 2 failing to get a connection says nothing
         // about attempt 1, so the unit must not be given back.
         SeckillService service = new SeckillService(
                 seckillActivityCacheService,
@@ -432,9 +434,9 @@ class SeckillServiceTest {
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
                 .thenThrow(new QueryTimeoutException("timeout"))
-                .thenThrow(new CannotCreateTransactionException("pool exhausted"));
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"));
 
-        assertThrows(CannotCreateTransactionException.class,
+        assertThrows(CannotGetJdbcConnectionException.class,
                 () -> service.deductStock(request(1)));
 
         verify(orderService, times(2)).createOrder(any());
@@ -442,7 +444,7 @@ class SeckillServiceTest {
     }
 
     @Test
-    void deductStock_allRetryAttemptsNeverStartedTransaction_compensatesOnce() {
+    void deductStock_allRetryAttemptsNeverAcquiredConnection_compensatesOnce() {
         SeckillService service = new SeckillService(
                 seckillActivityCacheService,
                 seckillActivityService,
@@ -456,9 +458,9 @@ class SeckillServiceTest {
         );
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
-                .thenThrow(new CannotCreateTransactionException("pool exhausted"));
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"));
 
-        assertThrows(CannotCreateTransactionException.class,
+        assertThrows(CannotGetJdbcConnectionException.class,
                 () -> service.deductStock(request(1)));
 
         verify(orderService, times(3)).createOrder(any());
@@ -467,7 +469,7 @@ class SeckillServiceTest {
 
     @Test
     void deductStock_retrySucceedsThenLaterStepThrows_doesNotCompensate() {
-        // Attempt 1 never started a transaction, attempt 2 committed the order. An exception
+        // Attempt 1 never got a connection, attempt 2 committed the order. An exception
         // thrown after that (here: by onSuccess) is not an attempt failure, so the committed
         // order's unit must not be given back.
         SeckillService service = new SeckillService(
@@ -483,7 +485,7 @@ class SeckillServiceTest {
         );
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
-                .thenThrow(new CannotCreateTransactionException("pool exhausted"))
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"))
                 .thenReturn(savedOrder());
         doThrow(new IllegalStateException("boom"))
                 .when(orderDBCircuitBreaker).onSuccess(anyLong(), any());
@@ -498,12 +500,12 @@ class SeckillServiceTest {
     @Test
     void deductStock_compensationItselfFails_originalExceptionStillPropagates() {
         stubUntilOrderCreation();
-        CannotCreateTransactionException failure = new CannotCreateTransactionException("db down");
+        CannotGetJdbcConnectionException failure = new CannotGetJdbcConnectionException("db down");
         when(orderService.createOrder(any())).thenThrow(failure);
         RedisSystemException redisDown = new RedisSystemException("redis down", new RuntimeException());
         when(seckillActivityCacheService.compensateStock(any())).thenThrow(redisDown);
 
-        CannotCreateTransactionException thrown = assertThrows(CannotCreateTransactionException.class,
+        CannotGetJdbcConnectionException thrown = assertThrows(CannotGetJdbcConnectionException.class,
                 () -> seckillService.deductStock(request(1)));
 
         assertSame(failure, thrown);

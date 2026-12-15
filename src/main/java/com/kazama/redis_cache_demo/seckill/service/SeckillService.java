@@ -18,7 +18,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
@@ -151,7 +151,7 @@ public class SeckillService {
             if (dbCalled) {
                 long duration = System.currentTimeMillis() - start;
                 orderDBCircuitBreaker.onError(duration , TimeUnit.MILLISECONDS , t);
-                if (allFailedBeforeTransactionStarted(attemptFailures, t)) {
+                if (allFailedBeforeConnectionAcquired(attemptFailures, t)) {
                     compensateCacheStock(request, t);
                 }
                 // Otherwise the outcome is unknown (the order may have committed): leave Redis
@@ -164,22 +164,27 @@ public class SeckillService {
     }
 
     /**
-     * Whether every order-creation attempt failed before its transaction started, so the order
-     * was definitely NOT committed to the DB and the Redis deduction can be given back.
+     * Whether every order-creation attempt failed before it got a DB connection, so no SQL was
+     * ever sent: the order was definitely NOT written and the Redis deduction can be given back.
      *
-     * Deliberately narrow: only a transaction that never started qualifies. Most other DB
-     * failures (flush/commit errors, timeouts, broken connections) can surface after the
-     * COMMIT was sent, so the order may exist. {@code DataIntegrityViolationException} is
-     * excluded too: hitting {@code uq_orders_user_activity} means the user may already have
-     * an order.
+     * {@code OrderService.createOrder} runs a single statement under autocommit (no Spring
+     * transaction), so "could not get a connection" surfaces as
+     * {@link CannotGetJdbcConnectionException} from {@code DataSourceUtils.getConnection},
+     * not as {@code CannotCreateTransactionException}.
+     *
+     * Deliberately narrow, and matched by exact type: its parent
+     * {@code DataAccessResourceFailureException} also covers I/O errors after the statement was
+     * sent, when the autocommit may already have happened. Timeouts and broken connections are
+     * excluded for the same reason. {@code DataIntegrityViolationException} is excluded too:
+     * hitting {@code uq_orders_user_activity} means the user may already have an order.
      *
      * {@code thrown} must itself be one of the attempt failures (Retry rethrows the last one).
      * Otherwise it came from somewhere else, e.g. a step after a retry that succeeded, and the
      * order may well be committed. This also rules out an empty list.
      */
-    private static boolean allFailedBeforeTransactionStarted(List<Throwable> attemptFailures, Throwable thrown) {
+    private static boolean allFailedBeforeConnectionAcquired(List<Throwable> attemptFailures, Throwable thrown) {
         return attemptFailures.contains(thrown)
-                && attemptFailures.stream().allMatch(e -> e instanceof CannotCreateTransactionException);
+                && attemptFailures.stream().allMatch(e -> e instanceof CannotGetJdbcConnectionException);
     }
 
     /**
