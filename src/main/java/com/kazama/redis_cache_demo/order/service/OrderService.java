@@ -28,6 +28,23 @@ public class OrderService {
      * hot seckill_activities row lock is released server-side, without waiting for the app to
      * send COMMIT. The UPDATE comes first in the CTE; if it matches no row (not enough stock)
      * the INSERTs select from an empty set and nothing is written.
+     *
+     * <p><b>Keep in step with the schema.</b> This bypasses JPA, so nothing on the {@link Orders}
+     * and {@link com.kazama.redis_cache_demo.order.entity.OrderCreatedOutbox} entities applies
+     * here, and nothing fails at startup when they drift apart. When {@code orders} or
+     * {@code order_created_outbox} changes ({@code src/main/resources/db/}), update this
+     * statement too:
+     * <ul>
+     *   <li>A new NOT NULL column without a DB default makes every order fail at runtime. A
+     *       nullable or defaulted one is silently left at NULL / its default.</li>
+     *   <li>{@code created_at} / {@code updated_at} of both inserted rows come from {@code now()}
+     *       (the DB clock, one value per statement), not from {@code @CreationTimestamp} /
+     *       {@code @UpdateTimestamp} (the JVM clock). The {@code seckill_activities} UPDATE does
+     *       not touch its {@code updated_at}.</li>
+     *   <li>{@code order_status} / {@code status} are written as the enum's {@code name()},
+     *       matching {@code @Enumerated(EnumType.STRING)}; {@code retry_count} as 0, matching the
+     *       entity default.</li>
+     * </ul>
      */
     private static final String CREATE_ORDER_SQL = """
             WITH stock AS (
