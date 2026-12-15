@@ -593,4 +593,81 @@ class SeckillServiceTest {
         assertSame(failure, thrown);
         assertArrayEquals(new Throwable[]{redisDown}, thrown.getSuppressed());
     }
+
+    // ------------------------------------------------------------ DB stock guard vs. breaker
+
+    private SeckillService serviceWithBreaker(CircuitBreaker breaker) {
+        return new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                breaker,
+                Retry.of("test", RetryConfig.custom().maxAttempts(1).build()),
+                orderService,
+                snowflakeGenerator
+        );
+    }
+
+    private void stubDbStockGuardRejects() {
+        when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
+                .thenReturn(CacheResult.hit(activeActivity()));
+        when(seckillActivityCacheService.deductStock(any())).thenReturn(49L);
+        when(snowflakeGenerator.nextId()).thenReturn(ORDER_ID);
+        when(orderService.createOrder(any()))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+    }
+
+    @Test
+    void deductStock_dbStockExhausted_recordsBreakerSuccessNotError() {
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+
+        assertThrows(SeckillDbStockExhaustedException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        verify(orderDBCircuitBreaker).onSuccess(anyLong(), any());
+        verify(orderDBCircuitBreaker, never()).onError(anyLong(), any(), any());
+    }
+
+    @Test
+    void deductStock_dbStockExhaustedForAFullWindow_breakerStaysClosed() {
+        // A whole sliding window of DB rejections must not open the breaker and block orders
+        // that still have stock.
+        CircuitBreaker realBreaker = CircuitBreaker.of("orderDB-test", CircuitBreakerConfig.custom()
+                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+                .slidingWindowSize(10)
+                .minimumNumberOfCalls(10)
+                .failureRateThreshold(50)
+                .build());
+        SeckillService service = serviceWithBreaker(realBreaker);
+        stubDbStockGuardRejects();
+
+        for (int i = 0; i < 10; i++) {
+            assertThrows(SeckillDbStockExhaustedException.class,
+                    () -> service.deductStock(request(1)));
+        }
+
+        assertEquals(CircuitBreaker.State.CLOSED, realBreaker.getState());
+        assertEquals(0, realBreaker.getMetrics().getNumberOfFailedCalls());
+    }
+
+    @Test
+    void deductStock_halfOpen_dbStockExhaustedProbesCloseTheBreaker() {
+        // The DB answered every probe: it is healthy, so the breaker closes instead of staying
+        // half-open (which would cap order creation at 3 concurrent DB calls).
+        CircuitBreaker realBreaker = CircuitBreaker.of("orderDB-test", CircuitBreakerConfig.custom()
+                .permittedNumberOfCallsInHalfOpenState(3)
+                .build());
+        realBreaker.transitionToOpenState();
+        realBreaker.transitionToHalfOpenState();
+        SeckillService service = serviceWithBreaker(realBreaker);
+        stubDbStockGuardRejects();
+
+        for (int i = 0; i < 3; i++) {
+            assertThrows(SeckillDbStockExhaustedException.class,
+                    () -> service.deductStock(request(1)));
+        }
+
+        assertEquals(CircuitBreaker.State.CLOSED, realBreaker.getState());
+    }
 }

@@ -151,7 +151,15 @@ public class SeckillService {
         } catch (Throwable t) {
             if (dbCalled) {
                 long duration = System.currentTimeMillis() - start;
-                orderDBCircuitBreaker.onError(duration , TimeUnit.MILLISECONDS , t);
+                if (t instanceof SeckillDbStockExhaustedException) {
+                    // The DB ran the statement and answered correctly: a business rejection, not
+                    // a DB fault. Recorded as a success, not ignored: an ignored call only releases
+                    // its permit, so a half-open breaker seeing mostly rejections would never
+                    // collect its probe results and would stay at 3 concurrent DB calls.
+                    orderDBCircuitBreaker.onSuccess(duration, TimeUnit.MILLISECONDS);
+                } else {
+                    orderDBCircuitBreaker.onError(duration , TimeUnit.MILLISECONDS , t);
+                }
                 if (noAttemptWroteTheOrder(attemptFailures, t)) {
                     // Every attempt must qualify, not just the last: "timeout, then DB stock
                     // exhausted" may mean the timed-out attempt committed and took the last unit,
