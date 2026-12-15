@@ -10,6 +10,7 @@ import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
 import com.kazama.redis_cache_demo.seckill.enums.Status;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillActivityNotFoundException;
+import com.kazama.redis_cache_demo.seckill.exception.SeckillDbStockExhaustedException;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillStockExhaustedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
@@ -21,11 +22,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.data.redis.RedisSystemException;
-import org.springframework.transaction.CannotCreateTransactionException;
-import org.springframework.transaction.TransactionSystemException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -374,13 +375,13 @@ class SeckillServiceTest {
     }
 
     @Test
-    void deductStock_transactionNeverStarted_compensatesRedisAndRethrows() {
+    void deductStock_connectionNeverAcquired_compensatesRedisAndRethrows() {
         stubUntilOrderCreation();
-        CannotCreateTransactionException failure =
-                new CannotCreateTransactionException("Could not open JPA EntityManager for transaction");
+        CannotGetJdbcConnectionException failure =
+                new CannotGetJdbcConnectionException("Failed to obtain JDBC Connection");
         when(orderService.createOrder(any())).thenThrow(failure);
 
-        CannotCreateTransactionException thrown = assertThrows(CannotCreateTransactionException.class,
+        CannotGetJdbcConnectionException thrown = assertThrows(CannotGetJdbcConnectionException.class,
                 () -> seckillService.deductStock(request(1)));
 
         assertSame(failure, thrown);
@@ -403,12 +404,14 @@ class SeckillServiceTest {
     }
 
     @Test
-    void deductStock_commitOutcomeUnknown_doesNotCompensate() {
+    void deductStock_connectionLostAfterStatementSent_doesNotCompensate() {
+        // The statement may have autocommitted before the connection broke. The parent type of
+        // CannotGetJdbcConnectionException must not be mistaken for "never reached the DB".
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
-                .thenThrow(new TransactionSystemException("connection lost during commit"));
+                .thenThrow(new DataAccessResourceFailureException("I/O error: connection reset"));
 
-        assertThrows(TransactionSystemException.class,
+        assertThrows(DataAccessResourceFailureException.class,
                 () -> seckillService.deductStock(request(1)));
 
         verify(seckillActivityCacheService, never()).compensateStock(any());
@@ -416,7 +419,7 @@ class SeckillServiceTest {
 
     @Test
     void deductStock_earlierRetryAttemptOutcomeUnknown_doesNotCompensateEvenIfLastFailureIsDefinite() {
-        // Attempt 1 may have committed; attempt 2 failing to start a transaction says nothing
+        // Attempt 1 may have committed; attempt 2 failing to get a connection says nothing
         // about attempt 1, so the unit must not be given back.
         SeckillService service = new SeckillService(
                 seckillActivityCacheService,
@@ -432,9 +435,9 @@ class SeckillServiceTest {
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
                 .thenThrow(new QueryTimeoutException("timeout"))
-                .thenThrow(new CannotCreateTransactionException("pool exhausted"));
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"));
 
-        assertThrows(CannotCreateTransactionException.class,
+        assertThrows(CannotGetJdbcConnectionException.class,
                 () -> service.deductStock(request(1)));
 
         verify(orderService, times(2)).createOrder(any());
@@ -442,7 +445,7 @@ class SeckillServiceTest {
     }
 
     @Test
-    void deductStock_allRetryAttemptsNeverStartedTransaction_compensatesOnce() {
+    void deductStock_allRetryAttemptsNeverAcquiredConnection_compensatesOnce() {
         SeckillService service = new SeckillService(
                 seckillActivityCacheService,
                 seckillActivityService,
@@ -456,9 +459,9 @@ class SeckillServiceTest {
         );
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
-                .thenThrow(new CannotCreateTransactionException("pool exhausted"));
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"));
 
-        assertThrows(CannotCreateTransactionException.class,
+        assertThrows(CannotGetJdbcConnectionException.class,
                 () -> service.deductStock(request(1)));
 
         verify(orderService, times(3)).createOrder(any());
@@ -467,7 +470,7 @@ class SeckillServiceTest {
 
     @Test
     void deductStock_retrySucceedsThenLaterStepThrows_doesNotCompensate() {
-        // Attempt 1 never started a transaction, attempt 2 committed the order. An exception
+        // Attempt 1 never got a connection, attempt 2 committed the order. An exception
         // thrown after that (here: by onSuccess) is not an attempt failure, so the committed
         // order's unit must not be given back.
         SeckillService service = new SeckillService(
@@ -483,7 +486,7 @@ class SeckillServiceTest {
         );
         stubUntilOrderCreation();
         when(orderService.createOrder(any()))
-                .thenThrow(new CannotCreateTransactionException("pool exhausted"))
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"))
                 .thenReturn(savedOrder());
         doThrow(new IllegalStateException("boom"))
                 .when(orderDBCircuitBreaker).onSuccess(anyLong(), any());
@@ -498,16 +501,173 @@ class SeckillServiceTest {
     @Test
     void deductStock_compensationItselfFails_originalExceptionStillPropagates() {
         stubUntilOrderCreation();
-        CannotCreateTransactionException failure = new CannotCreateTransactionException("db down");
+        CannotGetJdbcConnectionException failure = new CannotGetJdbcConnectionException("db down");
         when(orderService.createOrder(any())).thenThrow(failure);
         RedisSystemException redisDown = new RedisSystemException("redis down", new RuntimeException());
         when(seckillActivityCacheService.compensateStock(any())).thenThrow(redisDown);
 
-        CannotCreateTransactionException thrown = assertThrows(CannotCreateTransactionException.class,
+        CannotGetJdbcConnectionException thrown = assertThrows(CannotGetJdbcConnectionException.class,
                 () -> seckillService.deductStock(request(1)));
 
         assertSame(failure, thrown);
         assertArrayEquals(new Throwable[]{redisDown}, thrown.getSuppressed());
         verify(orderDBCircuitBreaker).onError(anyLong(), any(), eq(failure));
+    }
+
+    // ------------------------------------------------------------ DB stock guard rejected
+
+    private SeckillService serviceWithAttempts(int maxAttempts) {
+        return new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                orderDBCircuitBreaker,
+                Retry.of("test-" + maxAttempts + "-attempts", RetryConfig.custom()
+                        .maxAttempts(maxAttempts)
+                        .waitDuration(Duration.ofMillis(1))
+                        .build()),
+                orderService,
+                snowflakeGenerator
+        );
+    }
+
+    @Test
+    void deductStock_dbStockExhausted_releasesBuyerWithoutRestoringStock() {
+        // Redis held a unit the DB did not have: giving it back would keep Redis above zero
+        // after a sell-out, so only the user is released.
+        stubUntilOrderCreation();
+        SeckillDbStockExhaustedException failure = new SeckillDbStockExhaustedException("db sold out");
+        when(orderService.createOrder(any())).thenThrow(failure);
+
+        SeckillDbStockExhaustedException thrown = assertThrows(SeckillDbStockExhaustedException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        assertSame(failure, thrown);
+        verify(seckillActivityCacheService).releaseBuyer(request(1));
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_noConnectionThenDbStockExhausted_releasesBuyerWithoutRestoringStock() {
+        // Neither attempt wrote anything, and the DB says the stock is gone: release only.
+        SeckillService service = serviceWithAttempts(2);
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+
+        assertThrows(SeckillDbStockExhaustedException.class,
+                () -> service.deductStock(request(1)));
+
+        verify(seckillActivityCacheService).releaseBuyer(request(1));
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_outcomeUnknownThenDbStockExhausted_leavesRedisForReconciliation() {
+        // Attempt 1 may have committed and taken the last unit, which is exactly why attempt 2
+        // saw no stock: the user may own an order, so they must not be released.
+        SeckillService service = serviceWithAttempts(2);
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new QueryTimeoutException("timeout"))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+
+        assertThrows(SeckillDbStockExhaustedException.class,
+                () -> service.deductStock(request(1)));
+
+        verify(seckillActivityCacheService, never()).releaseBuyer(any());
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_releaseBuyerFails_originalExceptionStillPropagates() {
+        stubUntilOrderCreation();
+        SeckillDbStockExhaustedException failure = new SeckillDbStockExhaustedException("db sold out");
+        when(orderService.createOrder(any())).thenThrow(failure);
+        RedisSystemException redisDown = new RedisSystemException("redis down", new RuntimeException());
+        when(seckillActivityCacheService.releaseBuyer(any())).thenThrow(redisDown);
+
+        SeckillDbStockExhaustedException thrown = assertThrows(SeckillDbStockExhaustedException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        assertSame(failure, thrown);
+        assertArrayEquals(new Throwable[]{redisDown}, thrown.getSuppressed());
+    }
+
+    // ------------------------------------------------------------ DB stock guard vs. breaker
+
+    private SeckillService serviceWithBreaker(CircuitBreaker breaker) {
+        return new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                breaker,
+                Retry.of("test", RetryConfig.custom().maxAttempts(1).build()),
+                orderService,
+                snowflakeGenerator
+        );
+    }
+
+    private void stubDbStockGuardRejects() {
+        when(seckillActivityCacheService.getActivity(ACTIVITY_ID))
+                .thenReturn(CacheResult.hit(activeActivity()));
+        when(seckillActivityCacheService.deductStock(any())).thenReturn(49L);
+        when(snowflakeGenerator.nextId()).thenReturn(ORDER_ID);
+        when(orderService.createOrder(any()))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+    }
+
+    @Test
+    void deductStock_dbStockExhausted_recordsBreakerSuccessNotError() {
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+
+        assertThrows(SeckillDbStockExhaustedException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        verify(orderDBCircuitBreaker).onSuccess(anyLong(), any());
+        verify(orderDBCircuitBreaker, never()).onError(anyLong(), any(), any());
+    }
+
+    @Test
+    void deductStock_dbStockExhaustedForAFullWindow_breakerStaysClosed() {
+        // A whole sliding window of DB rejections must not open the breaker and block orders
+        // that still have stock.
+        CircuitBreaker realBreaker = CircuitBreaker.of("orderDB-test", CircuitBreakerConfig.custom()
+                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+                .slidingWindowSize(10)
+                .minimumNumberOfCalls(10)
+                .failureRateThreshold(50)
+                .build());
+        SeckillService service = serviceWithBreaker(realBreaker);
+        stubDbStockGuardRejects();
+
+        for (int i = 0; i < 10; i++) {
+            assertThrows(SeckillDbStockExhaustedException.class,
+                    () -> service.deductStock(request(1)));
+        }
+
+        assertEquals(CircuitBreaker.State.CLOSED, realBreaker.getState());
+        assertEquals(0, realBreaker.getMetrics().getNumberOfFailedCalls());
+    }
+
+    @Test
+    void deductStock_halfOpen_dbStockExhaustedProbesCloseTheBreaker() {
+        // The DB answered every probe: it is healthy, so the breaker closes instead of staying
+        // half-open (which would cap order creation at 3 concurrent DB calls).
+        CircuitBreaker realBreaker = CircuitBreaker.of("orderDB-test", CircuitBreakerConfig.custom()
+                .permittedNumberOfCallsInHalfOpenState(3)
+                .build());
+        realBreaker.transitionToOpenState();
+        realBreaker.transitionToHalfOpenState();
+        SeckillService service = serviceWithBreaker(realBreaker);
+        stubDbStockGuardRejects();
+
+        for (int i = 0; i < 3; i++) {
+            assertThrows(SeckillDbStockExhaustedException.class,
+                    () -> service.deductStock(request(1)));
+        }
+
+        assertEquals(CircuitBreaker.State.CLOSED, realBreaker.getState());
     }
 }
