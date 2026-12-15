@@ -1,6 +1,7 @@
 package com.kazama.redis_cache_demo.infra.schedule.job;
 
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
+import com.kazama.redis_cache_demo.seckill.dto.StockSnapshot;
 import com.kazama.redis_cache_demo.seckill.enums.Status;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillActivityNotFoundException;
 import com.kazama.redis_cache_demo.seckill.repository.SeckillActivityRepository;
@@ -53,7 +54,11 @@ public class SeckillCacheWarmingJob implements Job {
 
             // activity cache service
             seckillActivityCacheService.setActivity(seckillActivityDTO.id(), seckillActivityDTO, ttl);
-            seckillActivityCacheService.setStockIfAbsent(seckillActivityDTO.id(), seckillActivityDTO.totalStock(), ttl);
+            // remaining_stock, not totalStock: a late run (misfire) after Redis lost its data
+            // mid-sale must not hand out the sold units again. Before the sale they are equal.
+            StockSnapshot snapshot = seckillActivityRepository.findStockSnapshot(activityId)
+                    .orElseThrow(() -> new SeckillActivityNotFoundException("seckill activity is not found " + finalActivityId));
+            seckillActivityCacheService.restoreStockIfAbsent(seckillActivityDTO.id(), snapshot, ttl);
             log.info("Cache warming success for activityId: {}, ttl: {}s", activityId, ttl);
         }catch(Exception e){
             log.error("Cache warming failed for activityId: {}", activityId, e);
