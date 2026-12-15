@@ -10,6 +10,7 @@ import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
 import com.kazama.redis_cache_demo.seckill.enums.Status;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillActivityNotFoundException;
+import com.kazama.redis_cache_demo.seckill.exception.SeckillDbStockExhaustedException;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillStockExhaustedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
@@ -511,5 +512,85 @@ class SeckillServiceTest {
         assertSame(failure, thrown);
         assertArrayEquals(new Throwable[]{redisDown}, thrown.getSuppressed());
         verify(orderDBCircuitBreaker).onError(anyLong(), any(), eq(failure));
+    }
+
+    // ------------------------------------------------------------ DB stock guard rejected
+
+    private SeckillService serviceWithAttempts(int maxAttempts) {
+        return new SeckillService(
+                seckillActivityCacheService,
+                seckillActivityService,
+                orderDBCircuitBreaker,
+                Retry.of("test-" + maxAttempts + "-attempts", RetryConfig.custom()
+                        .maxAttempts(maxAttempts)
+                        .waitDuration(Duration.ofMillis(1))
+                        .build()),
+                orderService,
+                snowflakeGenerator
+        );
+    }
+
+    @Test
+    void deductStock_dbStockExhausted_releasesBuyerWithoutRestoringStock() {
+        // Redis held a unit the DB did not have: giving it back would keep Redis above zero
+        // after a sell-out, so only the user is released.
+        stubUntilOrderCreation();
+        SeckillDbStockExhaustedException failure = new SeckillDbStockExhaustedException("db sold out");
+        when(orderService.createOrder(any())).thenThrow(failure);
+
+        SeckillDbStockExhaustedException thrown = assertThrows(SeckillDbStockExhaustedException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        assertSame(failure, thrown);
+        verify(seckillActivityCacheService).releaseBuyer(request(1));
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_noConnectionThenDbStockExhausted_releasesBuyerWithoutRestoringStock() {
+        // Neither attempt wrote anything, and the DB says the stock is gone: release only.
+        SeckillService service = serviceWithAttempts(2);
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new CannotGetJdbcConnectionException("pool exhausted"))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+
+        assertThrows(SeckillDbStockExhaustedException.class,
+                () -> service.deductStock(request(1)));
+
+        verify(seckillActivityCacheService).releaseBuyer(request(1));
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_outcomeUnknownThenDbStockExhausted_leavesRedisForReconciliation() {
+        // Attempt 1 may have committed and taken the last unit, which is exactly why attempt 2
+        // saw no stock: the user may own an order, so they must not be released.
+        SeckillService service = serviceWithAttempts(2);
+        stubUntilOrderCreation();
+        when(orderService.createOrder(any()))
+                .thenThrow(new QueryTimeoutException("timeout"))
+                .thenThrow(new SeckillDbStockExhaustedException("db sold out"));
+
+        assertThrows(SeckillDbStockExhaustedException.class,
+                () -> service.deductStock(request(1)));
+
+        verify(seckillActivityCacheService, never()).releaseBuyer(any());
+        verify(seckillActivityCacheService, never()).compensateStock(any());
+    }
+
+    @Test
+    void deductStock_releaseBuyerFails_originalExceptionStillPropagates() {
+        stubUntilOrderCreation();
+        SeckillDbStockExhaustedException failure = new SeckillDbStockExhaustedException("db sold out");
+        when(orderService.createOrder(any())).thenThrow(failure);
+        RedisSystemException redisDown = new RedisSystemException("redis down", new RuntimeException());
+        when(seckillActivityCacheService.releaseBuyer(any())).thenThrow(redisDown);
+
+        SeckillDbStockExhaustedException thrown = assertThrows(SeckillDbStockExhaustedException.class,
+                () -> seckillService.deductStock(request(1)));
+
+        assertSame(failure, thrown);
+        assertArrayEquals(new Throwable[]{redisDown}, thrown.getSuppressed());
     }
 }

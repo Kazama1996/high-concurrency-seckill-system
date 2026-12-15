@@ -186,6 +186,48 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
         assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isFalse();
     }
 
+    // ------------------------------------------------------------ release_buyer.lua
+
+    @Test
+    void releaseBuyer_removesUserAndPendingEntry_butKeepsStockDeducted() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        long result = cacheService.releaseBuyer(request(1L, 2));
+
+        assertThat(result).isEqualTo(1L);
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("8");
+        assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isFalse();
+        assertThat(redisTemplate.opsForZSet().score(pendingKey(), "1:2")).isNull();
+        // Not rejected as a duplicate (-2) any more
+        assertThat(cacheService.deductStock(request(1L, 2))).isEqualTo(6L);
+    }
+
+    @Test
+    void releaseBuyer_lastUnitPhantom_redisReachesZeroAndRejectsInRedis() {
+        // Redis had one unit the DB did not: after release it stays consumed, so the next
+        // request is rejected in Redis (-3) instead of reaching the DB.
+        cacheService.reset(activityId, 1, 60);
+        cacheService.deductStock(request(1L, 1));
+
+        cacheService.releaseBuyer(request(1L, 1));
+
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("0");
+        assertThat(cacheService.deductStock(request(2L, 1))).isEqualTo(-3L);
+    }
+
+    @Test
+    void releaseBuyer_userNotInBuyerSet_returnsZeroAndLeavesOthers() {
+        cacheService.reset(activityId, 10, 60);
+        cacheService.deductStock(request(1L, 2));
+
+        long result = cacheService.releaseBuyer(request(2L, 2));
+
+        assertThat(result).isZero();
+        assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "1")).isTrue();
+        assertThat(redisTemplate.opsForZSet().score(pendingKey(), "1:2")).isNotNull();
+    }
+
     // ------------------------------------------------------------ pending (reconciliation)
 
     @Test

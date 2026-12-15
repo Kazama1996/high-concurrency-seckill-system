@@ -50,6 +50,11 @@ public class SeckillActivityCacheService {
             Long.class
     );
 
+    private static final RedisScript<Long> RELEASE_BUYER_SCRIPT = RedisScript.of(
+            new ClassPathResource("lua/seckill/release_buyer.lua"),
+            Long.class
+    );
+
     private String buildStockKey(Long activityId){
         return STOCK_KEY_PREFIX+activityId;
     }
@@ -217,6 +222,27 @@ public class SeckillActivityCacheService {
 
         log.debug("Compensate stock for activityId: {}, userId: {}, result: {}",
                 request.activityId(), request.userId(), result);
+        return result;
+    }
+
+    /**
+     * Settles a request whose order the DB stock guard rejected: removes the user from the buyer
+     * set and the pending set, but does NOT give the unit back to the Redis stock (see
+     * release_buyer.lua for why).
+     *
+     * @return 1 if the user was removed from the buyer set; 0 if they were not in it
+     */
+    public long releaseBuyer(SeckillRequest request){
+        Long result = redisTemplate.execute(RELEASE_BUYER_SCRIPT,
+                Arrays.asList(buildOrderKey(request.activityId()), buildPendingKey(request.activityId())),
+                String.valueOf(request.userId()),
+                String.valueOf(request.quantity()));
+
+        if(result == null){
+            log.warn("Redis execute returned null when releasing buyer activityId: {}, userId: {}",
+                    request.activityId(), request.userId());
+            return 0L;
+        }
         return result;
     }
 

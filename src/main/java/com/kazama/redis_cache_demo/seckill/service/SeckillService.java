@@ -11,6 +11,7 @@ import com.kazama.redis_cache_demo.order.service.OrderService;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillActivityNotFoundException;
+import com.kazama.redis_cache_demo.seckill.exception.SeckillDbStockExhaustedException;
 import com.kazama.redis_cache_demo.seckill.exception.SeckillStockExhaustedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.retry.Retry;
@@ -151,8 +152,16 @@ public class SeckillService {
             if (dbCalled) {
                 long duration = System.currentTimeMillis() - start;
                 orderDBCircuitBreaker.onError(duration , TimeUnit.MILLISECONDS , t);
-                if (allFailedBeforeConnectionAcquired(attemptFailures, t)) {
-                    compensateCacheStock(request, t);
+                if (noAttemptWroteTheOrder(attemptFailures, t)) {
+                    // Every attempt must qualify, not just the last: "timeout, then DB stock
+                    // exhausted" may mean the timed-out attempt committed and took the last unit,
+                    // which is exactly why the retry saw none. That user may own an order, so
+                    // they are left for reconciliation rather than released.
+                    if (attemptFailures.stream().anyMatch(e -> e instanceof SeckillDbStockExhaustedException)) {
+                        releaseBuyer(request, t);
+                    } else {
+                        compensateCacheStock(request, t);
+                    }
                 }
                 // Otherwise the outcome is unknown (the order may have committed): leave Redis
                 // as is. Giving the unit back could oversell; a reconciliation job is the fix.
@@ -164,27 +173,36 @@ public class SeckillService {
     }
 
     /**
-     * Whether every order-creation attempt failed before it got a DB connection, so no SQL was
-     * ever sent: the order was definitely NOT written and the Redis deduction can be given back.
-     *
-     * {@code OrderService.createOrder} runs a single statement under autocommit (no Spring
-     * transaction), so "could not get a connection" surfaces as
-     * {@link CannotGetJdbcConnectionException} from {@code DataSourceUtils.getConnection},
-     * not as {@code CannotCreateTransactionException}.
-     *
-     * Deliberately narrow, and matched by exact type: its parent
-     * {@code DataAccessResourceFailureException} also covers I/O errors after the statement was
-     * sent, when the autocommit may already have happened. Timeouts and broken connections are
-     * excluded for the same reason. {@code DataIntegrityViolationException} is excluded too:
-     * hitting {@code uq_orders_user_activity} means the user may already have an order.
+     * Whether every order-creation attempt definitely wrote nothing, so the Redis deduction can
+     * be settled now instead of waiting for reconciliation. See {@link #definitelyNotWritten}.
      *
      * {@code thrown} must itself be one of the attempt failures (Retry rethrows the last one).
      * Otherwise it came from somewhere else, e.g. a step after a retry that succeeded, and the
      * order may well be committed. This also rules out an empty list.
      */
-    private static boolean allFailedBeforeConnectionAcquired(List<Throwable> attemptFailures, Throwable thrown) {
+    private static boolean noAttemptWroteTheOrder(List<Throwable> attemptFailures, Throwable thrown) {
         return attemptFailures.contains(thrown)
-                && attemptFailures.stream().allMatch(e -> e instanceof CannotGetJdbcConnectionException);
+                && attemptFailures.stream().allMatch(SeckillService::definitelyNotWritten);
+    }
+
+    /**
+     * Deliberately narrow, and matched by exact type. Only two failures prove nothing was written:
+     * <ul>
+     *   <li>{@link CannotGetJdbcConnectionException}: thrown by {@code DataSourceUtils.getConnection},
+     *       before any SQL was sent. {@code OrderService.createOrder} runs one statement under
+     *       autocommit (no Spring transaction), so this replaces {@code CannotCreateTransactionException}.
+     *       Its parent {@code DataAccessResourceFailureException} does NOT qualify: it also covers
+     *       I/O errors after the statement was sent, when the autocommit may already have happened.</li>
+     *   <li>{@link SeckillDbStockExhaustedException}: the stock-guard CTE matched no row, so its
+     *       INSERTs selected from an empty set.</li>
+     * </ul>
+     * Timeouts and broken connections are excluded: the statement may have committed.
+     * {@code DataIntegrityViolationException} is excluded too: hitting
+     * {@code uq_orders_user_activity} means the user may already have an order.
+     */
+    private static boolean definitelyNotWritten(Throwable e) {
+        return e instanceof CannotGetJdbcConnectionException
+                || e instanceof SeckillDbStockExhaustedException;
     }
 
     /**
@@ -198,6 +216,27 @@ public class SeckillService {
         } catch (RuntimeException e) {
             log.warn("Failed to remove pending entry, reconciliation will clear it. activityId: {}, userId: {}",
                     request.activityId(), request.userId(), e);
+        }
+    }
+
+    /**
+     * The DB stock guard rejected the order: removes the user from the buyer and pending sets so
+     * they can try again, but does NOT give the unit back (Redis held more stock than the DB;
+     * see release_buyer.lua). Like {@link #compensateCacheStock}, a failure here is attached to
+     * the original exception, never thrown in its place. If it fails, the pending entry stays and
+     * reconciliation gives the unit back once; the next request that takes it is rejected by the
+     * DB again and dropped, so Redis still converges.
+     */
+    private void releaseBuyer(SeckillRequest request, Throwable cause) {
+        try {
+            long result = seckillActivityCacheService.releaseBuyer(request);
+            log.warn("DB stock exhausted while Redis had stock, released buyer without restoring stock. "
+                            + "activityId: {}, userId: {}, result: {}",
+                    request.activityId(), request.userId(), result);
+        } catch (RuntimeException e) {
+            log.error("Failed to release buyer after DB stock exhausted. activityId: {}, userId: {}",
+                    request.activityId(), request.userId(), e);
+            cause.addSuppressed(e);
         }
     }
 
