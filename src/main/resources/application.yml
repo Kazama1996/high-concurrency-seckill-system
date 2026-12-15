@@ -112,6 +112,9 @@ resilience4j:
         ignoreExceptions:
           - org.springframework.dao.DataIntegrityViolationException
           - org.springframework.dao.InvalidDataAccessApiUsageException
+          # DB stock only goes down: retrying the same order can only be rejected again, and
+          # each retry contends for the hot seckill_activities row lock for nothing.
+          - com.kazama.redis_cache_demo.seckill.exception.SeckillDbStockExhaustedException
 
 
 seckill:
