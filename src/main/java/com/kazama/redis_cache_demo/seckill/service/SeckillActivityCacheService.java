@@ -7,6 +7,7 @@ import com.kazama.redis_cache_demo.product.dto.ProductDTO;
 import com.kazama.redis_cache_demo.seckill.dto.PendingBuyer;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
+import com.kazama.redis_cache_demo.seckill.dto.StockSnapshot;
 import com.kazama.redis_cache_demo.seckill.entity.SeckillActivity;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -19,6 +20,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -47,6 +49,11 @@ public class SeckillActivityCacheService {
 
     private static final RedisScript<Long> COMPENSATE_STOCK_SCRIPT = RedisScript.of(
             new ClassPathResource("lua/seckill/compensate_stock.lua"),
+            Long.class
+    );
+
+    private static final RedisScript<Long> RESTORE_STOCK_SCRIPT = RedisScript.of(
+            new ClassPathResource("lua/seckill/restore_stock.lua"),
             Long.class
     );
 
@@ -85,22 +92,34 @@ public class SeckillActivityCacheService {
     }
 
     /**
-     * Writes the initial stock only if the stock key does not exist yet ({@code SET NX EX}).
+     * Writes the stock and the buyer set from a DB {@link StockSnapshot}, only if the stock key
+     * does not exist yet (NX semantics, see restore_stock.lua).
      * <p>
      * Used by cache warming and by the rewarming path. Once the activity is selling, the stock
      * key holds the live counter: a late or repeated warming run, or a rewarm triggered because
-     * only the activity JSON was evicted, must not overwrite it back to the initial value.
-     * The TTL is set in the same command, so the key can never be left without an expiry.
-     * Use {@link #reset} to overwrite on purpose.
+     * only the activity JSON was evicted, must not overwrite it. When Redis lost its data
+     * mid-sale, the snapshot restores what was sold: {@code remaining_stock} as the stock, and the
+     * users with an order as buyers, so they cannot buy again. The TTL is set in the same script,
+     * so the keys are never left without an expiry. Use {@link #reset} to overwrite on purpose.
      *
-     * @return true if the stock was written, false if a stock key already existed
+     * @return true if written, false if a stock key already existed
      */
-    public boolean setStockIfAbsent(Long activityId , long stock, long ttl){
-        String key = buildStockKey(activityId);
-        boolean written = Boolean.TRUE.equals(
-                redisTemplate.opsForValue().setIfAbsent(key, String.valueOf(stock), Duration.ofSeconds(ttl)));
-        if(!written){
-            log.info("Stock key {} already exists, keep the live value instead of writing {}", key, stock);
+    public boolean restoreStockIfAbsent(Long activityId, StockSnapshot snapshot, long ttl){
+        List<String> args = new ArrayList<>(snapshot.buyerIds().size() + 2);
+        args.add(String.valueOf(snapshot.remainingStock()));
+        args.add(String.valueOf(ttl));
+        snapshot.buyerIds().forEach(userId -> args.add(String.valueOf(userId)));
+
+        Long result = redisTemplate.execute(RESTORE_STOCK_SCRIPT,
+                Arrays.asList(buildStockKey(activityId), buildOrderKey(activityId)),
+                args.toArray());
+
+        boolean written = Long.valueOf(1L).equals(result);
+        if(written){
+            log.info("Restored stock for activityId: {}, stock: {}, buyers: {}",
+                    activityId, snapshot.remainingStock(), snapshot.buyerIds().size());
+        }else{
+            log.info("Stock key for activityId {} already exists, keep the live value", activityId);
         }
         return written;
     }

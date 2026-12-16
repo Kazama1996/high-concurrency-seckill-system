@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kazama.redis_cache_demo.AbstractRedisIntegrationTest;
 import com.kazama.redis_cache_demo.seckill.dto.PendingBuyer;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
+import com.kazama.redis_cache_demo.seckill.dto.StockSnapshot;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,7 +12,9 @@ import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -305,36 +308,76 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
         assertThat(redisTemplate.hasKey(pendingKey())).isFalse();
     }
 
-    // ------------------------------------------------------------ setStockIfAbsent (warming / rewarming)
+    // ------------------------------------------------------------ restore_stock.lua (warming / rewarming)
+
+    private static StockSnapshot snapshot(int remainingStock, Long... buyerIds) {
+        return new StockSnapshot(remainingStock, List.of(buyerIds));
+    }
 
     @Test
-    void setStockIfAbsent_noStockKey_writesStockWithTtl() {
-        boolean written = cacheService.setStockIfAbsent(activityId, 100, 60);
+    void restoreStockIfAbsent_noStockKey_writesStockWithTtl() {
+        boolean written = cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
 
         assertThat(written).isTrue();
         assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("100");
         assertThat(redisTemplate.getExpire(stockKey())).isPositive().isLessThanOrEqualTo(60L);
+        assertThat(redisTemplate.hasKey(ordersKey())).isFalse();
     }
 
     @Test
-    void setStockIfAbsent_whileSelling_keepsLiveStockAndBuyers() {
-        cacheService.setStockIfAbsent(activityId, 100, 60);
+    void restoreStockIfAbsent_whileSelling_keepsLiveStockAndBuyers() {
+        cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
         for (long userId = 1; userId <= 60; userId++) {
             cacheService.deductStock(request(userId, 1));
         }
 
         // A late or repeated warming run, or a rewarm after only the activity JSON was evicted
-        boolean written = cacheService.setStockIfAbsent(activityId, 100, 600);
+        boolean written = cacheService.restoreStockIfAbsent(activityId, snapshot(100, 999L), 600);
 
         assertThat(written).isFalse();
         assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("40");
         assertThat(redisTemplate.getExpire(stockKey())).isLessThanOrEqualTo(60L);
         assertThat(redisTemplate.opsForSet().size(ordersKey())).isEqualTo(60L);
+        assertThat(redisTemplate.opsForSet().isMember(ordersKey(), "999")).isFalse();
+    }
+
+    @Test
+    void restoreStockIfAbsent_afterRedisLostItsData_restoresStockAndBuyers_soBuyersCannotBuyAgain() {
+        // Sold 3 of 10 to users 1-3, then Redis lost everything: the DB snapshot says 7 left.
+        boolean written = cacheService.restoreStockIfAbsent(activityId, snapshot(7, 1L, 2L, 3L), 60);
+
+        assertThat(written).isTrue();
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("7");
+        assertThat(redisTemplate.opsForSet().members(ordersKey())).containsExactlyInAnyOrder("1", "2", "3");
+        assertThat(redisTemplate.getExpire(ordersKey())).isPositive().isLessThanOrEqualTo(60L);
+
+        assertThat(cacheService.deductStock(request(2L, 1))).isEqualTo(-2L);   // already bought
+        assertThat(cacheService.deductStock(request(4L, 1))).isEqualTo(6L);
+    }
+
+    @Test
+    void restoreStockIfAbsent_buyerSetSurvivedWithoutStockKey_keepsExistingMembers() {
+        // e.g. only the stock key was evicted: user 9 may be a buyer whose DB order is in flight
+        redisTemplate.opsForSet().add(ordersKey(), "9");
+
+        cacheService.restoreStockIfAbsent(activityId, snapshot(7, 1L), 60);
+
+        assertThat(redisTemplate.opsForSet().members(ordersKey())).containsExactlyInAnyOrder("1", "9");
+        assertThat(redisTemplate.getExpire(ordersKey())).isPositive().isLessThanOrEqualTo(60L);
+    }
+
+    @Test
+    void restoreStockIfAbsent_moreBuyersThanLuaCanUnpackAtOnce_restoresAll() {
+        Long[] buyers = LongStream.rangeClosed(1, 10_000).boxed().toArray(Long[]::new);
+
+        cacheService.restoreStockIfAbsent(activityId, snapshot(0, buyers), 60);
+
+        assertThat(redisTemplate.opsForSet().size(ordersKey())).isEqualTo(10_000L);
     }
 
     @Test
     void reset_stillOverwritesExistingStock() {
-        cacheService.setStockIfAbsent(activityId, 100, 60);
+        cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
         cacheService.deductStock(request(1L, 5));
 
         cacheService.reset(activityId, 100, 60);

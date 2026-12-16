@@ -15,6 +15,7 @@ import com.kazama.redis_cache_demo.product.repository.ProductRepository;
 import com.kazama.redis_cache_demo.product.service.ProductService;
 import com.kazama.redis_cache_demo.seckill.dto.CreateSeckillActivityRequest;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
+import com.kazama.redis_cache_demo.seckill.dto.StockSnapshot;
 import com.kazama.redis_cache_demo.seckill.entity.SeckillActivity;
 import com.kazama.redis_cache_demo.seckill.enums.Status;
 import com.kazama.redis_cache_demo.seckill.event.SeckillActivityCreatedEvent;
@@ -86,7 +87,7 @@ public class SeckillActivityService {
 
     }
 
-    private void writeActivityAndStockIntoCache(SeckillActivityDTO dto){
+    private void writeActivityAndStockIntoCache(SeckillActivityDTO dto, StockSnapshot snapshot){
 
         long ttl = ChronoUnit.SECONDS.between(ZonedDateTime.now(), dto.endTime());
 
@@ -97,7 +98,9 @@ public class SeckillActivityService {
         }
 
         seckillActivityCacheService.setActivity(dto.id() , dto, ttl);
-        seckillActivityCacheService.setStockIfAbsent(dto.id() , dto.remainingStock() , ttl);
+        // Stock and buyers come from the snapshot, not dto.remainingStock(): the snapshot reads
+        // remaining_stock and orders.user_id in one statement, so they match each other.
+        seckillActivityCacheService.restoreStockIfAbsent(dto.id(), snapshot, ttl);
     }
 
     private void setNullByActivityId(Long activityId){
@@ -123,11 +126,13 @@ public class SeckillActivityService {
                         setNullByActivityId(activityId);
                         throw new SeckillActivityNotFoundException("Seckill activity not found" + activityId);
                     });
+            StockSnapshot snapshot = seckillActivityRepository.findStockSnapshot(activityId)
+                    .orElseThrow(() -> new SeckillActivityNotFoundException("Seckill activity not found" + activityId));
             long duration = System.currentTimeMillis() - start;
             seckillActivityCircuitBreaker.onSuccess(duration , TimeUnit.MILLISECONDS);
 
 
-            writeActivityAndStockIntoCache(seckillActivityById);
+            writeActivityAndStockIntoCache(seckillActivityById, snapshot);
             log.info("Query seckill activity success from the DB then write into cache success: {}" , activityId);
             return seckillActivityById;
 
