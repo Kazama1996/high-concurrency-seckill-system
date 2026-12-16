@@ -250,6 +250,7 @@ src/main/resources/
 ├── application.yml         # All config (datasource, Redis, Kafka, Resilience4j, Quartz)
 ├── lua/
 │   ├── seckill/deduct_stock.lua           # Atomic stock deduction + idempotency
+│   ├── seckill/restore_stock.lua          # Write stock + buyer set from a DB snapshot, only if stock key absent
 │   └── ratelimit/sliding_window_ratelimiter.lua  # Sorted-set sliding window
 └── db/                     # SQL schema files (auto-run on startup via spring.sql.init)
 ```
@@ -271,6 +272,7 @@ POST /api/v1/seckill/deduct
   │       MISS → SeckillActivityService.rewarming()
   │               └─ Bloom filter check → Redisson RLock (3s wait, watchdog-renewed lease)
   │                   └─ Double-check cache → load from DB → write back to Redis
+  │                       (stock + buyers via restore_stock.lua from one DB snapshot, only if stock key absent)
   │       NULL_HIT → throw 404
   │
   ├─ 2. Validate quantity (1 ≤ qty ≤ maxQuantityPerOrder)
@@ -357,6 +359,8 @@ Four independent circuit breakers, each with: sliding window size 10, failure th
 ### Cache Warming
 When a seckill activity is created, a `SeckillActivityCreatedEvent` fires after transaction commit. `SeckillActivityEventListener` schedules a Quartz one-shot job to run `SECKILL_WARMUP_MINUTES_BEFORE` minutes before the activity's start time, which pre-populates `seckill:activity:*` and `seckill:stock:*` keys in Redis.
 
+Both warming and rewarming write stock through `SeckillActivityCacheService.restoreStockIfAbsent`, which runs `restore_stock.lua`. Its input is a `StockSnapshot` from `SeckillActivityRepository.findStockSnapshot`: `remaining_stock` plus the users who already have an order, read in **one** SQL statement so both come from the same snapshot. The script writes `seckill:stock:{id}` and adds those users to `seckill:orders:{id}` only if the stock key does not exist: an existing key is the live counter and is never overwritten. This matters when Redis loses its data mid-sale. Without the buyer set, a user who already bought would pass `deduct_stock.lua` again and then hit `uq_orders_user_activity`, so that unit would be lost for good. `remaining_stock` is used instead of `totalStock` so a late (misfired) warming run doesn't hand out sold units again.
+
 ---
 
 ## Common Development Workflows
@@ -392,6 +396,7 @@ curl -X DELETE http://localhost:8080/api/v1/dev/init/seckill/1/reset
 
 ### Lua scripts location
 - Stock deduction: `src/main/resources/lua/seckill/deduct_stock.lua`
+- Stock restore (warming / rewarming): `src/main/resources/lua/seckill/restore_stock.lua`
 - Rate limiting: `src/main/resources/lua/ratelimit/sliding_window_ratelimiter.lua`
 
 ### DB schema
