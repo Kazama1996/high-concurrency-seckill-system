@@ -126,11 +126,12 @@ public class SeckillActivityCacheService {
     }
 
     /**
-     * True if both the stock key and the activity JSON are in Redis, so the warm-up sweep can
-     * skip the activity without reading the DB snapshot. A NULL sentinel does not count as warm.
+     * True if both the stock counter and the activity JSON are in Redis, so the warm-up sweep can
+     * skip the activity without reading the DB snapshot. A NULL sentinel in either key does not
+     * count as warm: deduct_stock.lua rejects every request while the stock key holds one.
      */
     public boolean isWarm(Long activityId){
-        return Boolean.TRUE.equals(redisTemplate.hasKey(buildStockKey(activityId)))
+        return getStock(activityId).status() == Status.HIT
                 && getActivity(activityId).status() == Status.HIT;
     }
 
@@ -181,16 +182,23 @@ public class SeckillActivityCacheService {
     }
 
 
+    // The NULL sentinels are written only if the key is absent (NX). The caller decided "not
+    // found" from a Bloom filter or DB read that may be stale by now, e.g. another instance's
+    // warm-up sweep wrote the real value in between: a plain SET would replace the live stock
+    // counter with "NULL", and every request would be rejected until the sentinel expired.
+
     public void setNullActivity(Long activityId){
-        String key = buildActivityKey(activityId);
-        redisTemplate.opsForValue().set(key, NULL_CACHE_VALUE, Duration.ofSeconds(NULL_CACHE_TTL));
-        log.debug("WRITE NULL VALUE: {} , TTL:{}" , key , NULL_CACHE_TTL);
+        setNullIfAbsent(buildActivityKey(activityId));
     }
 
     public void setNullStock(Long activityId){
-        String key = buildStockKey(activityId);
-        redisTemplate.opsForValue().set(key, NULL_CACHE_VALUE, Duration.ofSeconds(NULL_CACHE_TTL));
-        log.debug("WRITE NULL VALUE: {} , TTL:{}" , key , NULL_CACHE_TTL);
+        setNullIfAbsent(buildStockKey(activityId));
+    }
+
+    private void setNullIfAbsent(String key){
+        boolean written = Boolean.TRUE.equals(redisTemplate.opsForValue()
+                .setIfAbsent(key, NULL_CACHE_VALUE, Duration.ofSeconds(NULL_CACHE_TTL)));
+        log.debug("WRITE NULL VALUE: {} , TTL:{}, written: {}" , key , NULL_CACHE_TTL, written);
     }
 
     public void deleteActivity(Long activityId) {
