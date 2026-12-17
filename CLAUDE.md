@@ -299,8 +299,8 @@ POST /api/v1/seckill/deduct
   ├─ KafkaTemplate.send(topic, payload) per record
   │   ├─ success → status=SENT
   │   └─ failure → retry_count++; status=DEAD_LETTER if retry_count ≥ MAX_RETRY_ATTEMPTS(5), else status=FAILED (retried next cycle)
-  └─ separately: SELECT order_created_outbox WHERE status=SENDING AND updatedAt < now-5min
-      └─ found (e.g. app crashed mid-publish) → force straight to status=DEAD_LETTER
+  └─ separately, in ONE statement: UPDATE order_created_outbox WHERE status=SENDING AND updatedAt < now-5min
+      └─ (e.g. app crashed mid-publish) → retry_count++; status=FAILED (retried next cycle), or DEAD_LETTER on the last retry
 
   [Kafka Consumer: SeckillOrderNotificationConsumer, manual ack]
   ├─ NotificationIdempotencyService.isAlreadyProcessed(orderId)?
@@ -340,7 +340,9 @@ Order creation and outbox record insertion share a single `@Transactional` bound
 
 `OutboxStatus` is a 5-state machine: `PENDING` → `SENDING` → `SENT`, or `SENDING` → `FAILED` (retryable) → ... → `DEAD_LETTER` (terminal, once `OutboxStatusUpdateService.MAX_RETRY_ATTEMPTS` = 5 attempts have failed). `OutboxPollingJob` claims a batch by bulk-updating the matched rows to `SENDING` *before* dispatch, so a later poll cycle can't re-claim and double-publish the same rows, then calls `OutboxPublisherService.publish` per record. On send failure, `OrderCreatedOutboxRepository.bulkMarkFailed` runs a native `UPDATE ... SET retry_count = retry_count+1, status = CASE WHEN retry_count+1 >= :maxRetry THEN 'DEAD_LETTER' ELSE 'FAILED' END` — the retry-count increment and the terminal-state boundary check happen atomically in one SQL statement.
 
-Each poll cycle also looks for records stuck in `SENDING` for longer than `OutboxPollingJob.SENDING_TIMEOUT` (5 minutes) — e.g. the app crashed after claiming a batch but before the Kafka send callback ran — and force-fails them straight to `DEAD_LETTER` via `markFailedBatch(ids, MAX_RETRY_ATTEMPTS)`, since a stuck record's actual delivery outcome is unknown and shouldn't be silently retried forever.
+Each poll cycle also looks for records stuck in `SENDING` for longer than `OutboxPollingJob.SENDING_TIMEOUT` (5 minutes) — e.g. the app crashed after claiming a batch but before the Kafka send callback ran — and recovers them via `OutboxStatusUpdateService.recoverStuckSending`: `retry_count + 1`, back to `FAILED` to be retried next cycle, or `DEAD_LETTER` once the retries are used up, like a send failure. `OrderCreatedOutboxRepository.recoverStuckSending` is **one** conditional statement, `UPDATE ... WHERE status = 'SENDING' AND updated_at < :cutoff`, not a SELECT of the stuck ids followed by an UPDATE by id: with two pollers, the two-step version let both recover the same row (retry_count counted twice), or mark FAILED a row that had meanwhile been recovered and re-claimed into a fresh SENDING (sent twice). Postgres re-checks the WHERE after waiting on a concurrent update of the same row, so each stuck row is recovered exactly once.
+
+`QuartzConfig` defines its own `SchedulerFactoryBean`, so Spring Boot's Quartz auto-configuration backs off and `spring.quartz.*` is not applied automatically: `schedulerFactoryBean` reads `spring.quartz.auto-startup` itself. `application-test.yml` sets it to `false`, so background jobs don't run during integration tests and race the jobs a test invokes directly.
 
 Quartz infrastructure (`JobFactory`, `SchedulerFactoryBean`, `Scheduler`) lives in `infra/schedule/config/QuartzConfig`, kept free of any job-specific definitions. Each feature owns its own `JobDetail`/`Trigger` beans in its own `config` package (e.g. `infra/outbox/config/OutboxQuartzConfig`), following this repo's package-by-feature convention — mirrors how `order/config`, `product/config`, `seckill/config` each hold their own `CircuitBreakerConfig`. `schedulerFactoryBean` accepts `JobDetail[]`/`Trigger[]` so new jobs are auto-collected without modifying that bean method.
 
