@@ -9,12 +9,17 @@
 --
 -- Returns:
 --   1 stock and buyers written
---   0 stock key already exists: nothing written
+--   0 stock key already holds a live counter: nothing written
 --
 -- An existing stock key is the live counter (it already reflects every Redis deduction, including
 -- ones whose DB order is still in flight), so it and its buyer set are never touched.
 
-if redis.call('EXISTS', KEYS[1]) == 1 then
+-- "NULL" is the not-found sentinel rewarming writes when the Bloom filter or the DB says the activity
+-- does not exist (120s TTL). It is not a live counter: overwrite it, or an activity wrongly
+-- rejected once (e.g. created on another instance) could not be warmed while requests keep
+-- rewriting the sentinel.
+local current = redis.call('GET', KEYS[1])
+if current and current ~= 'NULL' then
     return 0
 end
 

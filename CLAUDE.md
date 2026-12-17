@@ -216,7 +216,7 @@ src/main/java/com/kazama/redis_cache_demo/
 │   │                      # SeckillCacheWarmupService (periodic cache warming sweep)
 │   ├── entity/            # SeckillActivity JPA entity
 │   ├── dto/               # Request/response DTOs
-│   ├── event/             # SeckillActivityCreatedEvent (published after creation commits; no listener yet)
+│   ├── event/             # SeckillActivityCreatedEvent, SeckillActivityBloomFilterListener (AFTER_COMMIT: add id to activity Bloom filter)
 │   └── repository/
 ├── order/
 │   ├── service/           # OrderService (@Transactional: save order + outbox record),
@@ -231,7 +231,7 @@ src/main/java/com/kazama/redis_cache_demo/
 ├── notification/
 │   └── kafka/consumer/    # SeckillOrderNotificationConsumer (manual-ack, idempotency-checked mock email log)
 └── infra/
-    ├── bloomfilter/        # Redisson Bloom Filter (cache penetration guard)
+    ├── bloomfilter/        # In-memory Guava Bloom filters per instance, product + seckill activity (cache penetration guard)
     ├── cache/              # CacheResult<T> wrapper (HIT / MISS / NULL_HIT)
     ├── circuitbreaker/     # @ProductDBCircuitBreaker, @RedisCircuitBreaker, etc. (annotations)
     ├── idempotency/        # NotificationIdempotencyService (Redis-backed dedup for the notification consumer)
@@ -251,7 +251,7 @@ src/main/resources/
 ├── application.yml         # All config (datasource, Redis, Kafka, Resilience4j, Quartz)
 ├── lua/
 │   ├── seckill/deduct_stock.lua           # Atomic stock deduction + idempotency
-│   ├── seckill/restore_stock.lua          # Write stock + buyer set from a DB snapshot, only if stock key absent
+│   ├── seckill/restore_stock.lua          # Write stock + buyer set from a DB snapshot, only if stock key absent or the NULL sentinel
 │   └── ratelimit/sliding_window_ratelimiter.lua  # Sorted-set sliding window
 └── db/                     # SQL schema files (auto-run on startup via spring.sql.init)
 ```
@@ -331,7 +331,7 @@ POST /api/v1/seckill/deduct
 `deduct_stock.lua` executes stock check + idempotency (SADD) + decrement (DECRBY) in a single Redis atomic operation. Avoids retry overhead from optimistic locking under high contention.
 
 ### Cache Protection
-- **Penetration:** Bloom filter rejects requests for IDs that were never inserted — prevents DB queries for non-existent keys.
+- **Penetration:** Bloom filter rejects requests for IDs that were never inserted — prevents DB queries for non-existent keys. The filters are in-memory Guava filters, one per instance, loaded from the DB at startup (`AbstractBloomFilterService.init`). `rebuild()` fills a new filter and only then swaps it in, so a real id is never rejected while loading; `add`/`addAll` and the swap share a lock, so an id added mid-rebuild is kept. A seckill activity created after startup is added by `SeckillActivityBloomFilterListener` (AFTER_COMMIT) on the instance that created it, and by every other instance's warm-up sweep (see Cache Warming) — without that, rewarming answered 404 for it whenever it was missing from Redis, until the next restart.
 - **Breakdown:** Redisson RLock (with watchdog auto-renewal) ensures only one thread reloads a hot key from DB on cache miss.
 - **Avalanche:** Product cache TTL = 3600s + random [0, 300)s jitter to stagger mass expiry.
 
@@ -360,11 +360,11 @@ Four independent circuit breakers, each with: sliding window size 10, failure th
 | `redis` | Redis operations (records `RedisException`, `TimeoutException`) |
 
 ### Cache Warming
-`SeckillWarmupSweepJob` (Quartz, at startup and then every minute, configured in `seckill/config/SeckillWarmupQuartzConfig`) calls `SeckillCacheWarmupService.warmUpDueActivities`. It lists, via `SeckillActivityRepository.findIdsToWarmUpAt`, every activity that is not cancelled, not ended, and starts within `SECKILL_WARMUP_MINUTES_BEFORE` minutes (activities already on sale included), and pre-populates `seckill:stock:*` and then `seckill:activity:*` for each. The work is derived from the DB on every run, so nothing is lost on restart. This replaced a one-shot Quartz job per activity, which lived only in the in-memory `RAMJobStore` and was silently dropped by a restart before the warm-up.
+`SeckillWarmupSweepJob` (Quartz, at startup and then every minute, configured in `seckill/config/SeckillWarmupQuartzConfig`) calls `SeckillCacheWarmupService.warmUpDueActivities`. It lists, via `SeckillActivityRepository.findIdsToWarmUpAt`, every activity that is not cancelled, not ended, and starts within `SECKILL_WARMUP_MINUTES_BEFORE` minutes (activities already on sale included), and pre-populates `seckill:stock:*` and then `seckill:activity:*` for each. Each run first adds the listed ids to the instance's activity Bloom filter, so an activity created on another instance is known here by the time it is near or in its sale, the only time rewarming serves it. The work is derived from the DB on every run, so nothing is lost on restart. This replaced a one-shot Quartz job per activity, which lived only in the in-memory `RAMJobStore` and was silently dropped by a restart before the warm-up.
 
 An activity whose stock key and activity JSON are both in Redis (`SeckillActivityCacheService.isWarm`) is skipped without touching the DB, so a run doesn't read every activity's order snapshot every minute. One activity failing is logged and doesn't stop the others; if listing the activities fails, the run is skipped and the next one retries. Running repeatedly, or on several instances at once, is safe because the stock write is NX (below): no "already warmed" flag or lock.
 
-Both warming and rewarming write stock through `SeckillActivityCacheService.restoreStockIfAbsent`, which runs `restore_stock.lua`. Its input is a `StockSnapshot` from `SeckillActivityRepository.findStockSnapshot`: `remaining_stock` plus the users who already have an order, read in **one** SQL statement so both come from the same snapshot. The script writes `seckill:stock:{id}` and adds those users to `seckill:orders:{id}` only if the stock key does not exist: an existing key is the live counter and is never overwritten. This matters when Redis loses its data mid-sale. Without the buyer set, a user who already bought would pass `deduct_stock.lua` again and then hit `uq_orders_user_activity`, so that unit would be lost for good. `remaining_stock` is used instead of `totalStock` so a late (misfired) warming run doesn't hand out sold units again.
+Both warming and rewarming write stock through `SeckillActivityCacheService.restoreStockIfAbsent`, which runs `restore_stock.lua`. Its input is a `StockSnapshot` from `SeckillActivityRepository.findStockSnapshot`: `remaining_stock` plus the users who already have an order, read in **one** SQL statement so both come from the same snapshot. The script writes `seckill:stock:{id}` and adds those users to `seckill:orders:{id}` only if the stock key does not exist: an existing key is the live counter and is never overwritten. The one exception is the `"NULL"` not-found sentinel rewarming writes (120s TTL), which is overwritten: otherwise an activity wrongly rejected once (e.g. not yet in that instance's Bloom filter) could not be warmed while requests keep rewriting the sentinel. This matters when Redis loses its data mid-sale. Without the buyer set, a user who already bought would pass `deduct_stock.lua` again and then hit `uq_orders_user_activity`, so that unit would be lost for good. `remaining_stock` is used instead of `totalStock` so a late (misfired) warming run doesn't hand out sold units again.
 
 ---
 

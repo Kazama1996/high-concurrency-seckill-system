@@ -1,5 +1,6 @@
 package com.kazama.redis_cache_demo.seckill.service;
 
+import com.kazama.redis_cache_demo.infra.bloomfilter.impl.SeckillActivityBloomFilterService;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.StockSnapshot;
 import com.kazama.redis_cache_demo.seckill.enums.Status;
@@ -25,6 +26,11 @@ import java.util.Optional;
  * <p>
  * Safe to run on several instances at once and to repeat: the stock is written by
  * restore_stock.lua only if the stock key is absent, so no "already warmed" flag or lock is needed.
+ * <p>
+ * Each run also adds the listed ids to this instance's activity Bloom filter. The filter is local
+ * to each instance and only the instance that created an activity adds it at creation
+ * ({@code SeckillActivityBloomFilterListener}); every instance runs this sweep, so the others catch
+ * up within one run for every activity near or in its sale, the only ones rewarming serves.
  */
 @Service
 @Slf4j
@@ -32,13 +38,16 @@ public class SeckillCacheWarmupService {
 
     private final SeckillActivityRepository seckillActivityRepository;
     private final SeckillActivityCacheService seckillActivityCacheService;
+    private final SeckillActivityBloomFilterService seckillActivityBloomFilterService;
     private final long minutesBefore;
 
     public SeckillCacheWarmupService(SeckillActivityRepository seckillActivityRepository,
                                      SeckillActivityCacheService seckillActivityCacheService,
+                                     SeckillActivityBloomFilterService seckillActivityBloomFilterService,
                                      @Value("${seckill.warmup.minutes-before:60}") long minutesBefore) {
         this.seckillActivityRepository = seckillActivityRepository;
         this.seckillActivityCacheService = seckillActivityCacheService;
+        this.seckillActivityBloomFilterService = seckillActivityBloomFilterService;
         this.minutesBefore = minutesBefore;
     }
 
@@ -50,6 +59,10 @@ public class SeckillCacheWarmupService {
         ZonedDateTime zonedNow = ZonedDateTime.ofInstant(now, ZoneId.systemDefault());
         List<Long> activityIds = seckillActivityRepository
                 .findIdsToWarmUpAt(zonedNow, zonedNow.plusMinutes(minutesBefore));
+
+        // Before warming: an activity created on another instance is not in this instance's filter,
+        // so rewarming here would answer 404 for it whenever it is missing from Redis.
+        seckillActivityBloomFilterService.addAll(activityIds);
 
         for (Long activityId : activityIds) {
             try {

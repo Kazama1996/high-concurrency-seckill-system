@@ -8,7 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RedissonClient;
 import org.springframework.stereotype.Service;
 
-import java.util.List;
+import java.util.Collection;
 
 @Service
 @Slf4j
@@ -42,9 +42,7 @@ public class SeckillActivityBloomFilterService extends AbstractBloomFilterServic
     }
 
     @Override
-    protected void loadAll() {
-        List<Long> ids = seckillActivityRepository.findAllIds();
-        addAll(ids);
-        log.info("[bloom:seckill:activity] loaded {} product IDs", ids.size());
+    protected Collection<Long> loadAllIds() {
+        return seckillActivityRepository.findAllIds();
     }
 }
