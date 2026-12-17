@@ -1,7 +1,6 @@
 package com.kazama.redis_cache_demo.infra.schedule.job;
 
 
-import com.kazama.redis_cache_demo.infra.outbox.enums.OutboxStatus;
 import com.kazama.redis_cache_demo.order.entity.OrderCreatedOutbox;
 import com.kazama.redis_cache_demo.order.repository.OrderCreatedOutboxRepository;
 import com.kazama.redis_cache_demo.order.service.OutboxPublisherService;
@@ -39,14 +38,9 @@ public class OutboxPollingJob implements Job {
 
         List<OrderCreatedOutbox> targets = orderCreatedOutboxRepository.claimPendingBatch(BATCH_LIMIT);
 
-        List<OrderCreatedOutbox> stuckSending = orderCreatedOutboxRepository
-                .findByStatusAndUpdatedAtBefore(OutboxStatus.SENDING, Instant.now().minus(SENDING_TIMEOUT));
-
-        if (!stuckSending.isEmpty()) {
-            log.warn("Found {} outbox records stuck in SENDING, retrying", stuckSending.size());
-            List<Long> stuckIds = stuckSending.stream().map(OrderCreatedOutbox::getId).toList();
-            statusUpdateService.markFailedBatch(stuckIds, OutboxStatusUpdateService.MAX_RETRY_ATTEMPTS);
-
+        int recovered = statusUpdateService.recoverStuckSending(Instant.now().minus(SENDING_TIMEOUT));
+        if (recovered > 0) {
+            log.warn("Recovered {} outbox records stuck in SENDING, will retry them", recovered);
         }
 
         if (targets.isEmpty()) return;

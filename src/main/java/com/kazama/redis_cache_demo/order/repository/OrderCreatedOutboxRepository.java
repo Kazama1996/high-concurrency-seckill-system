@@ -15,7 +15,23 @@ import java.util.List;
 @Repository
 public interface OrderCreatedOutboxRepository extends JpaRepository<OrderCreatedOutbox , Long> {
 
-    List<OrderCreatedOutbox> findByStatusAndUpdatedAtBefore(OutboxStatus status , Instant threshold);
+    // Recovers records stuck in SENDING (claimed, but the send callback never ran, e.g. the app
+    // crashed). The "is it still stuck?" check and the update are ONE statement, like
+    // claimPendingBatch: a separate SELECT of the ids followed by an UPDATE by id let two pollers
+    // both recover the same row (retry_count counted twice), or update a row that had meanwhile
+    // been recovered and re-claimed into a fresh SENDING (marked FAILED mid-send, sent twice).
+    // Postgres re-checks the WHERE after waiting on a concurrent update of the same row, so each
+    // stuck row is recovered by exactly one caller.
+    @Transactional
+    @Modifying(clearAutomatically = true)
+    @Query(value = """
+    UPDATE order_created_outbox
+        SET retry_count = retry_count + 1,
+            status = CASE WHEN retry_count + 1 >= :maxRetry THEN 'DEAD_LETTER' ELSE 'FAILED' END,
+            updated_at = now()
+        WHERE status = 'SENDING' AND updated_at < :cutoff
+    """, nativeQuery = true)
+    int recoverStuckSending(@Param("cutoff") Instant cutoff, @Param("maxRetry") int maxRetry);
 
     // Deliberately not @Modifying: @Modifying routes execution through executeUpdate(), which
     // discards any RETURNING result set. Leaving this as a plain query lets Spring Data call

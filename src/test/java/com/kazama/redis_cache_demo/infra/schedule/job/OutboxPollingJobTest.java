@@ -44,25 +44,22 @@ class OutboxPollingJobTest {
     @Test
     void execute_allSourcesEmpty_doesNothing() throws JobExecutionException {
         when(outboxRepository.claimPendingBatch(anyInt())).thenReturn(List.of());
-        when(outboxRepository.findByStatusAndUpdatedAtBefore(eq(OutboxStatus.SENDING),any(Instant.class))).thenReturn(List.of());
 
         outboxPollingJob.execute(context);
 
-        verifyNoInteractions(statusUpdateService);
+        verify(statusUpdateService).recoverStuckSending(any(Instant.class));
         verifyNoInteractions(outboxPublisherService);
 
     }
 
     @Test
-    void execute_stuckSendingFound_marksFailedBatch() throws JobExecutionException {
-        OrderCreatedOutbox stuck = outbox(1L);
+    void execute_stuckSendingFound_recoversWithoutPublishing() throws JobExecutionException {
         when(outboxRepository.claimPendingBatch(anyInt())).thenReturn(List.of());
-        when(outboxRepository.findByStatusAndUpdatedAtBefore(eq(OutboxStatus.SENDING), any(Instant.class)))
-                .thenReturn(List.of(stuck));
+        when(statusUpdateService.recoverStuckSending(any(Instant.class))).thenReturn(1);
 
         outboxPollingJob.execute(context);
 
-        verify(statusUpdateService).markFailedBatch(List.of(1L), OutboxStatusUpdateService.MAX_RETRY_ATTEMPTS);
+        verify(statusUpdateService).recoverStuckSending(any(Instant.class));
         verifyNoInteractions(outboxPublisherService);
 
     }
@@ -71,8 +68,6 @@ class OutboxPollingJobTest {
     void execute_nonEmptyTargets_claimsBeforePublishing() throws JobExecutionException {
         OrderCreatedOutbox target = outbox(2L);
         when(outboxRepository.claimPendingBatch(anyInt())).thenReturn(List.of(target));
-        when(outboxRepository.findByStatusAndUpdatedAtBefore(eq(OutboxStatus.SENDING), any(Instant.class)))
-                .thenReturn(List.of());
 
         outboxPollingJob.execute(context);
 
@@ -87,8 +82,6 @@ class OutboxPollingJobTest {
         OrderCreatedOutbox target2 = outbox(3L);
         when(outboxRepository.claimPendingBatch(anyInt()))
                 .thenReturn(List.of(target1, target2));
-        when(outboxRepository.findByStatusAndUpdatedAtBefore(eq(OutboxStatus.SENDING), any(Instant.class)))
-                .thenReturn(List.of());
 
         outboxPollingJob.execute(context);
 
@@ -99,15 +92,13 @@ class OutboxPollingJobTest {
 
     @Test
     void execute_stuckSendingAndTargetsBothPresent_bothBranchesFire() throws JobExecutionException {
-        OrderCreatedOutbox stuck = outbox(1L);
         OrderCreatedOutbox target = outbox(2L);
         when(outboxRepository.claimPendingBatch(anyInt())).thenReturn(List.of(target));
-        when(outboxRepository.findByStatusAndUpdatedAtBefore(eq(OutboxStatus.SENDING), any(Instant.class)))
-                .thenReturn(List.of(stuck));
+        when(statusUpdateService.recoverStuckSending(any(Instant.class))).thenReturn(1);
 
         outboxPollingJob.execute(context);
 
-        verify(statusUpdateService).markFailedBatch(List.of(1L), OutboxStatusUpdateService.MAX_RETRY_ATTEMPTS);
+        verify(statusUpdateService).recoverStuckSending(any(Instant.class));
         verify(outboxPublisherService).publish(target);
     }
 
@@ -115,12 +106,12 @@ class OutboxPollingJobTest {
     void execute_computesStuckSendingCutoffAsFiveMinutesAgo() throws JobExecutionException {
         when(outboxRepository.claimPendingBatch(anyInt())).thenReturn(List.of());
         ArgumentCaptor<Instant> cutoffCaptor = ArgumentCaptor.forClass(Instant.class);
-        when(outboxRepository.findByStatusAndUpdatedAtBefore(eq(OutboxStatus.SENDING), cutoffCaptor.capture()))
-                .thenReturn(List.of());
 
         Instant before = Instant.now();
         outboxPollingJob.execute(context);
         Instant after = Instant.now();
+
+        verify(statusUpdateService).recoverStuckSending(cutoffCaptor.capture());
 
         Instant cutoff = cutoffCaptor.getValue();
         assertFalse(cutoff.isBefore(before.minusSeconds(300)));

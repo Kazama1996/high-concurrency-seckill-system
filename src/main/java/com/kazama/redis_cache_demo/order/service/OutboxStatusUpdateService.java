@@ -6,6 +6,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.util.List;
 
 @Service
@@ -26,8 +27,14 @@ public class OutboxStatusUpdateService {
         orderCreatedOutboxRepository.bulkMarkFailed(List.of(id), maxRetry);
     }
 
+    /**
+     * Marks every record stuck in SENDING since before {@code cutoff} as failed (retry_count + 1,
+     * DEAD_LETTER once the retries are used up), in one conditional UPDATE.
+     *
+     * @return how many records were recovered
+     */
     @Transactional
-    public void markFailedBatch(List<Long> ids, int maxRetry) {
-        orderCreatedOutboxRepository.bulkMarkFailed(ids, maxRetry);
+    public int recoverStuckSending(Instant cutoff) {
+        return orderCreatedOutboxRepository.recoverStuckSending(cutoff, MAX_RETRY_ATTEMPTS);
     }
 }
