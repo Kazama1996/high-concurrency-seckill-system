@@ -330,6 +330,21 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
     }
 
     @Test
+    void restoreStockIfAbsent_overNullSentinel_writesStockAndBuyers() {
+        // Rewarming wrote the not-found sentinel (e.g. this instance's Bloom filter did not know the
+        // activity yet); requests keep rewriting it, so warming must not treat it as a live counter.
+        cacheService.setNullStock(activityId);
+
+        boolean written = cacheService.restoreStockIfAbsent(activityId, snapshot(40, 1L, 2L), 600);
+
+        assertThat(written).isTrue();
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("40");
+        assertThat(redisTemplate.getExpire(stockKey())).isGreaterThan(120L).isLessThanOrEqualTo(600L);
+        assertThat(redisTemplate.opsForSet().members(ordersKey())).containsExactlyInAnyOrder("1", "2");
+        assertThat(cacheService.deductStock(request(3L, 1))).isEqualTo(39L);
+    }
+
+    @Test
     void restoreStockIfAbsent_whileSelling_keepsLiveStockAndBuyers() {
         cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
         for (long userId = 1; userId <= 60; userId++) {

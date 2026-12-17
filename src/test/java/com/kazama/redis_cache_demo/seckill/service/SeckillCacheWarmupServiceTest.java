@@ -1,5 +1,6 @@
 package com.kazama.redis_cache_demo.seckill.service;
 
+import com.kazama.redis_cache_demo.infra.bloomfilter.impl.SeckillActivityBloomFilterService;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.StockSnapshot;
 import com.kazama.redis_cache_demo.seckill.enums.Status;
@@ -30,6 +31,7 @@ class SeckillCacheWarmupServiceTest {
 
     @Mock private SeckillActivityRepository seckillActivityRepository;
     @Mock private SeckillActivityCacheService cacheService;
+    @Mock private SeckillActivityBloomFilterService bloomFilterService;
 
     private SeckillCacheWarmupService service;
 
@@ -40,7 +42,7 @@ class SeckillCacheWarmupServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new SeckillCacheWarmupService(seckillActivityRepository, cacheService, MINUTES_BEFORE);
+        service = new SeckillCacheWarmupService(seckillActivityRepository, cacheService, bloomFilterService, MINUTES_BEFORE);
     }
 
     private static SeckillActivityDTO activity(Long id, Status status, ZonedDateTime start, ZonedDateTime end) {
@@ -96,6 +98,20 @@ class SeckillCacheWarmupServiceTest {
         verify(seckillActivityRepository, never()).findStockSnapshot(any());
         verify(cacheService, never()).restoreStockIfAbsent(any(), any(), anyLong());
         verify(cacheService, never()).setActivity(any(), any(), anyLong());
+    }
+
+    @Test
+    void addsListedIdsToBloomFilter_beforeWarming_evenIfAlreadyWarm() {
+        // An activity created on another instance is not in this instance's filter; the sweep is
+        // how this instance learns about it.
+        due(1L, 2L);
+        when(cacheService.isWarm(anyLong())).thenReturn(true);
+
+        service.warmUpDueActivities(NOW);
+
+        InOrder inOrder = inOrder(bloomFilterService, cacheService);
+        inOrder.verify(bloomFilterService).addAll(List.of(1L, 2L));
+        inOrder.verify(cacheService).isWarm(1L);
     }
 
     @Test
