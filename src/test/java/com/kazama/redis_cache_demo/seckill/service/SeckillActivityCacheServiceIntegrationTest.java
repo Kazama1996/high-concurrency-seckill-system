@@ -447,10 +447,55 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
     }
 
     @Test
+    void isWarm_stockNullSentinel_false() {
+        // deduct_stock.lua rejects every request while the stock key holds "NULL": the sweep must
+        // not skip the activity as warm
+        cacheService.setNullStock(activityId);
+        cacheService.setActivity(activityId, activity(), 60);
+
+        assertThat(cacheService.isWarm(activityId)).isFalse();
+    }
+
+    @Test
     void isWarm_activityNullSentinel_false() {
         cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
         cacheService.setNullActivity(activityId);
 
         assertThat(cacheService.isWarm(activityId)).isFalse();
+    }
+
+    // ------------------------------------------------------------ NULL sentinels
+
+    @Test
+    void setNullStock_liveCounterPresent_keepsIt() {
+        // An instance whose Bloom filter does not know the activity yet decided "not found", but
+        // another instance's sweep wrote the real stock in the meantime
+        cacheService.restoreStockIfAbsent(activityId, snapshot(100), 600);
+        cacheService.deductStock(request(1L, 1));
+
+        cacheService.setNullStock(activityId);
+
+        assertThat(redisTemplate.opsForValue().get(stockKey())).isEqualTo("99");
+        assertThat(redisTemplate.getExpire(stockKey())).isGreaterThan(120L);
+        assertThat(cacheService.deductStock(request(2L, 1))).isEqualTo(98L);
+    }
+
+    @Test
+    void setNullStock_absent_writesSentinelWithShortTtl() {
+        cacheService.setNullStock(activityId);
+
+        assertThat(cacheService.getStock(activityId).status())
+                .isEqualTo(com.kazama.redis_cache_demo.infra.cache.Status.NULL_HIT);
+        assertThat(redisTemplate.getExpire(stockKey())).isPositive().isLessThanOrEqualTo(120L);
+    }
+
+    @Test
+    void setNullActivity_activityPresent_keepsIt() {
+        cacheService.setActivity(activityId, activity(), 600);
+
+        cacheService.setNullActivity(activityId);
+
+        assertThat(cacheService.getActivity(activityId).status())
+                .isEqualTo(com.kazama.redis_cache_demo.infra.cache.Status.HIT);
     }
 }
