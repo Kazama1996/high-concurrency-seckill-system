@@ -28,6 +28,20 @@ public interface SeckillActivityRepository extends JpaRepository<SeckillActivity
     """)
     List<Long> findIdsOnSaleAt(@org.springframework.data.repository.query.Param("now") ZonedDateTime now);
 
+    /**
+     * Ids of activities to warm at {@code now}: not cancelled, not ended, and starting no later
+     * than {@code warmupHorizon} (now + the warm-up lead time). Includes activities already on
+     * sale, so a warm-up missed before the start (restart, Redis lost its data) is caught up.
+     */
+    @Query("""
+      SELECT s.id FROM SeckillActivity s
+      WHERE s.status <> 'CANCELLED'
+      AND s.startTime <= :warmupHorizon
+      AND s.endTime > :now
+    """)
+    List<Long> findIdsToWarmUpAt(@org.springframework.data.repository.query.Param("now") ZonedDateTime now,
+                                 @org.springframework.data.repository.query.Param("warmupHorizon") ZonedDateTime warmupHorizon);
+
     /** One row per order of the activity (userId null if none); see {@link #findStockSnapshot}. */
     interface StockRow {
         Integer getRemainingStock();

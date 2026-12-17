@@ -3,6 +3,7 @@ package com.kazama.redis_cache_demo.seckill.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kazama.redis_cache_demo.infra.cache.CacheResult;
+import com.kazama.redis_cache_demo.infra.cache.Status;
 import com.kazama.redis_cache_demo.product.dto.ProductDTO;
 import com.kazama.redis_cache_demo.seckill.dto.PendingBuyer;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
@@ -122,6 +123,15 @@ public class SeckillActivityCacheService {
             log.info("Stock key for activityId {} already exists, keep the live value", activityId);
         }
         return written;
+    }
+
+    /**
+     * True if both the stock key and the activity JSON are in Redis, so the warm-up sweep can
+     * skip the activity without reading the DB snapshot. A NULL sentinel does not count as warm.
+     */
+    public boolean isWarm(Long activityId){
+        return Boolean.TRUE.equals(redisTemplate.hasKey(buildStockKey(activityId)))
+                && getActivity(activityId).status() == Status.HIT;
     }
 
     public CacheResult<SeckillActivityDTO> getActivity(Long activityId){

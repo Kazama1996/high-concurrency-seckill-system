@@ -50,6 +50,24 @@ class SeckillActivityRepositoryIntegrationTest extends AbstractPostgresIntegrati
         assertThat(result).doesNotContain(notStarted, ended, cancelled);
     }
 
+    @Test
+    void findIdsToWarmUpAt_returnsStartingWithinHorizonOrOnSale_notLaterNotEndedNotCancelled() {
+        ZonedDateTime now = ZonedDateTime.now();
+        ZonedDateTime horizon = now.plusMinutes(60);
+        Long startsWithinHorizon = seed(now.plusMinutes(30), now.plusHours(2), Status.PENDING);
+        Long onSale = seed(now.minusHours(1), now.plusHours(1), Status.ACTIVE);
+        // Ends before the horizon: shifting findIdsOnSaleAt to the horizon would wrongly drop it
+        Long onSaleEndingBeforeHorizon = seed(now.minusHours(1), now.plusMinutes(10), Status.ACTIVE);
+        Long startsAfterHorizon = seed(now.plusMinutes(90), now.plusHours(3), Status.PENDING);
+        Long ended = seed(now.minusHours(2), now.minusMinutes(1), Status.ENDED);
+        Long cancelled = seed(now.plusMinutes(30), now.plusHours(2), Status.CANCELLED);
+
+        List<Long> result = repository.findIdsToWarmUpAt(now, horizon);
+
+        assertThat(result).contains(startsWithinHorizon, onSale, onSaleEndingBeforeHorizon);
+        assertThat(result).doesNotContain(startsAfterHorizon, ended, cancelled);
+    }
+
     // ------------------------------------------------------------ findStockSnapshot
 
     @Autowired

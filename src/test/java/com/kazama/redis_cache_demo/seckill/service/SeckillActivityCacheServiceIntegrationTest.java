@@ -3,8 +3,10 @@ package com.kazama.redis_cache_demo.seckill.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.kazama.redis_cache_demo.AbstractRedisIntegrationTest;
 import com.kazama.redis_cache_demo.seckill.dto.PendingBuyer;
+import com.kazama.redis_cache_demo.seckill.dto.SeckillActivityDTO;
 import com.kazama.redis_cache_demo.seckill.dto.SeckillRequest;
 import com.kazama.redis_cache_demo.seckill.dto.StockSnapshot;
+import com.kazama.redis_cache_demo.seckill.enums.Status;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -12,6 +14,8 @@ import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.math.BigDecimal;
+import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.LongStream;
@@ -42,7 +46,8 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
         redisTemplate = new StringRedisTemplate(connectionFactory);
         redisTemplate.afterPropertiesSet();
 
-        cacheService = new SeckillActivityCacheService(redisTemplate, new ObjectMapper());
+        // findAndRegisterModules: like Spring's mapper, so SeckillActivityDTO's ZonedDateTime round-trips
+        cacheService = new SeckillActivityCacheService(redisTemplate, new ObjectMapper().findAndRegisterModules());
     }
 
     @BeforeEach
@@ -393,5 +398,44 @@ class SeckillActivityCacheServiceIntegrationTest extends AbstractRedisIntegratio
         cacheService.compensateStock(request(1L, 2));
 
         assertThat(redisTemplate.getExpire(stockKey())).isPositive();
+    }
+
+    // ------------------------------------------------------------ isWarm (warm-up sweep)
+
+    private SeckillActivityDTO activity() {
+        ZonedDateTime now = ZonedDateTime.now();
+        return new SeckillActivityDTO(activityId, 1L, BigDecimal.valueOf(100), BigDecimal.valueOf(50),
+                100, 100, 1, now.plusMinutes(5), now.plusHours(1), Status.PENDING);
+    }
+
+    @Test
+    void isWarm_stockAndActivityPresent_true() {
+        cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
+        cacheService.setActivity(activityId, activity(), 60);
+
+        assertThat(cacheService.isWarm(activityId)).isTrue();
+    }
+
+    @Test
+    void isWarm_onlyActivityPresent_false() {
+        // The case deduct_stock.lua answers "activity expired": the sweep must restore the stock
+        cacheService.setActivity(activityId, activity(), 60);
+
+        assertThat(cacheService.isWarm(activityId)).isFalse();
+    }
+
+    @Test
+    void isWarm_onlyStockPresent_false() {
+        cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
+
+        assertThat(cacheService.isWarm(activityId)).isFalse();
+    }
+
+    @Test
+    void isWarm_activityNullSentinel_false() {
+        cacheService.restoreStockIfAbsent(activityId, snapshot(100), 60);
+        cacheService.setNullActivity(activityId);
+
+        assertThat(cacheService.isWarm(activityId)).isFalse();
     }
 }

@@ -213,9 +213,10 @@ src/main/java/com/kazama/redis_cache_demo/
 │   ├── controller/        # SeckillController, SeckillActivityController
 │   ├── service/           # SeckillService (orchestration), SeckillActivityService (DB+lock),
 │   │                      # SeckillActivityCacheService (Redis R/W + Lua)
+│   │                      # SeckillCacheWarmupService (periodic cache warming sweep)
 │   ├── entity/            # SeckillActivity JPA entity
 │   ├── dto/               # Request/response DTOs
-│   ├── event/             # SeckillActivityEventListener (schedules cache warming after creation)
+│   ├── event/             # SeckillActivityCreatedEvent (published after creation commits; no listener yet)
 │   └── repository/
 ├── order/
 │   ├── service/           # OrderService (@Transactional: save order + outbox record),
@@ -242,7 +243,7 @@ src/main/java/com/kazama/redis_cache_demo/
     ├── schedule/
     │   ├── config/         # QuartzConfig (JobFactory/SchedulerFactoryBean/Scheduler — pure infra),
     │   │                   # AutowiringSpringBeanJobFactory
-    │   └── job/            # SeckillCacheWarmingJob (Quartz), OutboxPollingJob (Quartz, every 5s — dispatch + stuck-SENDING recovery)
+    │   └── job/            # SeckillWarmupSweepJob (Quartz, every 1 min — cache warming), OutboxPollingJob (Quartz, every 5s — dispatch + stuck-SENDING recovery)
     ├── diagnostic/         # DiagnosticController + DiagnosticService
     └── init/               # DataInitController + DataInitService (seed data)
 
@@ -357,7 +358,9 @@ Four independent circuit breakers, each with: sliding window size 10, failure th
 | `redis` | Redis operations (records `RedisException`, `TimeoutException`) |
 
 ### Cache Warming
-When a seckill activity is created, a `SeckillActivityCreatedEvent` fires after transaction commit. `SeckillActivityEventListener` schedules a Quartz one-shot job to run `SECKILL_WARMUP_MINUTES_BEFORE` minutes before the activity's start time, which pre-populates `seckill:activity:*` and `seckill:stock:*` keys in Redis.
+`SeckillWarmupSweepJob` (Quartz, at startup and then every minute, configured in `seckill/config/SeckillWarmupQuartzConfig`) calls `SeckillCacheWarmupService.warmUpDueActivities`. It lists, via `SeckillActivityRepository.findIdsToWarmUpAt`, every activity that is not cancelled, not ended, and starts within `SECKILL_WARMUP_MINUTES_BEFORE` minutes (activities already on sale included), and pre-populates `seckill:stock:*` and then `seckill:activity:*` for each. The work is derived from the DB on every run, so nothing is lost on restart. This replaced a one-shot Quartz job per activity, which lived only in the in-memory `RAMJobStore` and was silently dropped by a restart before the warm-up.
+
+An activity whose stock key and activity JSON are both in Redis (`SeckillActivityCacheService.isWarm`) is skipped without touching the DB, so a run doesn't read every activity's order snapshot every minute. One activity failing is logged and doesn't stop the others; if listing the activities fails, the run is skipped and the next one retries. Running repeatedly, or on several instances at once, is safe because the stock write is NX (below): no "already warmed" flag or lock.
 
 Both warming and rewarming write stock through `SeckillActivityCacheService.restoreStockIfAbsent`, which runs `restore_stock.lua`. Its input is a `StockSnapshot` from `SeckillActivityRepository.findStockSnapshot`: `remaining_stock` plus the users who already have an order, read in **one** SQL statement so both come from the same snapshot. The script writes `seckill:stock:{id}` and adds those users to `seckill:orders:{id}` only if the stock key does not exist: an existing key is the live counter and is never overwritten. This matters when Redis loses its data mid-sale. Without the buyer set, a user who already bought would pass `deduct_stock.lua` again and then hit `uq_orders_user_activity`, so that unit would be lost for good. `remaining_stock` is used instead of `totalStock` so a late (misfired) warming run doesn't hand out sold units again.
 
